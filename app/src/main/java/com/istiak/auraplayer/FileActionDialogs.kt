@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,8 +24,13 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
@@ -59,8 +65,10 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -71,6 +79,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -89,7 +98,8 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -659,8 +669,11 @@ fun MoveToVaultConfirmationDialog(
 
 /**
  * Redesigned Rename Video dialog (`24.dp` corners) with Aura Blue icon badge, extension pill badge,
- * auto-focused `OutlinedTextField` with cursor at end, clear `×` button, and inline invalid-character validation.
+ * auto-focused state-based Outlined input (`TextFieldState` + `TextFieldLineLimits.SingleLine`) with
+ * cursor initialized at `TextRange(0)`, native horizontal edge auto-scroll during handle drag,
+ * clear `×` button (`clearText()`), and inline invalid-character validation.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RenameFileDialog(
     video: VideoItem,
@@ -677,179 +690,212 @@ fun RenameFileDialog(
     val initialName = remember(video.id, video.displayName) {
         video.displayName.substringBeforeLast('.')
     }
-    var nameValue by remember(video.id, video.displayName) {
-        mutableStateOf(
-            TextFieldValue(
-                text = initialName,
-                selection = TextRange(initialName.length)
-            )
-        )
-    }
-    val focusRequester = remember { FocusRequester() }
-    val invalidChars = remember { setOf('/', '\\', ':', '*', '?', '"', '<', '>', '|') }
-    val trimmedName = nameValue.text.trim()
-    val hasInvalidChars = nameValue.text.any { it in invalidChars }
-    val isRenameEnabled = trimmedName.isNotEmpty() && !hasInvalidChars
 
-    Dialog(onDismissRequest = onDismiss) {
-        LaunchedEffect(video.id) {
-            runCatching { focusRequester.requestFocus() }
-        }
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = surfaceColor,
-            border = BorderStroke(1.dp, borderColor),
-            tonalElevation = 6.dp,
-            shadowElevation = 16.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("rename_file_dialog")
-        ) {
-            Column(
+    key(video.id, video.displayName) {
+        val renameTextFieldState = rememberTextFieldState(
+            initialText = initialName,
+            initialSelection = TextRange(0)
+        )
+        val focusRequester = remember { FocusRequester() }
+        val interactionSource = remember { MutableInteractionSource() }
+        val horizontalScrollState = rememberScrollState()
+        val invalidChars = remember { setOf('/', '\\', ':', '*', '?', '"', '<', '>', '|') }
+        val currentText = renameTextFieldState.text.toString()
+        val trimmedName = currentText.trim()
+        val hasInvalidChars = currentText.any { it in invalidChars }
+        val isRenameEnabled = trimmedName.isNotEmpty() && !hasInvalidChars
+        val fieldColors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = primaryColor,
+            unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+            focusedLabelColor = primaryColor,
+            cursorColor = primaryColor
+        )
+
+        Dialog(onDismissRequest = onDismiss) {
+            LaunchedEffect(video.id) {
+                runCatching { focusRequester.requestFocus() }
+            }
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = surfaceColor,
+                border = BorderStroke(1.dp, borderColor),
+                tonalElevation = 6.dp,
+                shadowElevation = 16.dp,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 22.dp, vertical = 20.dp)
+                    .testTag("rename_file_dialog")
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(13.dp))
-                            .background(primaryColor.copy(alpha = 0.12f))
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Edit,
-                            contentDescription = null,
-                            tint = primaryColor,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.width(12.dp))
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "Rename video",
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(primaryColor.copy(alpha = 0.12f))
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
-                                    .testTag("rename_extension_badge")
-                            ) {
-                                Text(
-                                    text = ".$extension",
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = primaryColor
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "Extension .$extension is preserved automatically",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                OutlinedTextField(
-                    value = nameValue,
-                    onValueChange = { nameValue = it },
-                    singleLine = true,
-                    isError = hasInvalidChars,
-                    label = { Text("File name") },
-                    trailingIcon = {
-                        if (nameValue.text.isNotEmpty()) {
-                            IconButton(
-                                onClick = { nameValue = TextFieldValue("") },
-                                modifier = Modifier.testTag("rename_clear_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Clear name",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    },
-                    supportingText = if (hasInvalidChars) {
-                        {
-                            Text(
-                                text = "Cannot contain / \\ : * ? \" < > |",
-                                fontSize = 12.sp,
-                                color = DangerRed
-                            )
-                        }
-                    } else null,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = primaryColor,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
-                        focusedLabelColor = primaryColor,
-                        cursorColor = primaryColor
-                    ),
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .focusRequester(focusRequester)
-                        .testTag("rename_file_input")
-                )
-
-                Spacer(modifier = Modifier.height(18.dp))
-
-                Row(
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
+                        .padding(horizontal = 22.dp, vertical = 20.dp)
                 ) {
-                    TextButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.testTag("rename_cancel_button")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = "Cancel",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontWeight = FontWeight.Medium
-                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(primaryColor.copy(alpha = 0.12f))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = null,
+                                tint = primaryColor,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(12.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Rename video",
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(primaryColor.copy(alpha = 0.12f))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                        .testTag("rename_extension_badge")
+                                ) {
+                                    Text(
+                                        text = ".$extension",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = primaryColor
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Extension .$extension is preserved automatically",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Button(
-                        onClick = {
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    BasicTextField(
+                        state = renameTextFieldState,
+                        lineLimits = TextFieldLineLimits.SingleLine,
+                        scrollState = horizontalScrollState,
+                        interactionSource = interactionSource,
+                        textStyle = LocalTextStyle.current.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontSize = 16.sp
+                        ),
+                        cursorBrush = SolidColor(if (hasInvalidChars) DangerRed else primaryColor),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        onKeyboardAction = {
                             if (isRenameEnabled) {
                                 onConfirmRename(trimmedName)
                             }
                         },
-                        enabled = isRenameEnabled,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = primaryColor,
-                            contentColor = Color.White
-                        ),
+                        decorator = { innerTextField ->
+                            OutlinedTextFieldDefaults.DecorationBox(
+                                value = currentText,
+                                innerTextField = innerTextField,
+                                enabled = true,
+                                singleLine = true,
+                                visualTransformation = VisualTransformation.None,
+                                interactionSource = interactionSource,
+                                isError = hasInvalidChars,
+                                label = { Text("File name") },
+                                trailingIcon = {
+                                    if (currentText.isNotEmpty()) {
+                                        IconButton(
+                                            onClick = { renameTextFieldState.clearText() },
+                                            modifier = Modifier.testTag("rename_clear_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Clear name",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                },
+                                supportingText = if (hasInvalidChars) {
+                                    {
+                                        Text(
+                                            text = "Cannot contain / \\ : * ? \" < > |",
+                                            fontSize = 12.sp,
+                                            color = DangerRed
+                                        )
+                                    }
+                                } else null,
+                                colors = fieldColors,
+                                container = {
+                                    OutlinedTextFieldDefaults.Container(
+                                        enabled = true,
+                                        isError = hasInvalidChars,
+                                        interactionSource = interactionSource,
+                                        colors = fieldColors,
+                                        shape = RoundedCornerShape(14.dp)
+                                    )
+                                }
+                            )
+                        },
                         modifier = Modifier
-                            .height(42.dp)
-                            .testTag("rename_file_confirm_button")
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester)
+                            .testTag("rename_file_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(18.dp))
+
+                    Row(
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = "Rename",
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 8.dp)
-                        )
+                        TextButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.testTag("rename_cancel_button")
+                        ) {
+                            Text(
+                                text = "Cancel",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = {
+                                if (isRenameEnabled) {
+                                    onConfirmRename(trimmedName)
+                                }
+                            },
+                            enabled = isRenameEnabled,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = primaryColor,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .height(42.dp)
+                                .testTag("rename_file_confirm_button")
+                        ) {
+                            Text(
+                                text = "Rename",
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 8.dp)
+                            )
+                        }
                     }
                 }
             }
