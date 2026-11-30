@@ -186,6 +186,12 @@ sealed class RenameVideoResult {
     data class Error(val message: String) : RenameVideoResult()
 }
 
+sealed class RenameVideoDetailedResult {
+    data class Success(val updatedVideo: VideoItem) : RenameVideoDetailedResult()
+    data class RequiresWritePermission(val intentSender: IntentSender) : RenameVideoDetailedResult()
+    data class Error(val message: String) : RenameVideoDetailedResult()
+}
+
 sealed class BatchFileOperationResult {
     data class Completed(val processedCount: Int) : BatchFileOperationResult()
     data class RequiresDeleteConfirmation(
@@ -644,8 +650,18 @@ class VideoRepository(private val context: Context) {
 
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
-                    val rawTitle = cursor.getString(titleCol) ?: "Untitled Video"
-                    val displayName = cursor.getString(displayNameCol) ?: "$rawTitle.mp4"
+                    val rawTitle = cursor.getString(titleCol)?.takeIf { it.isNotBlank() }
+                    val rawDisplayName = cursor.getString(displayNameCol)?.takeIf { it.isNotBlank() }
+                    val dataPath = if (dataCol >= 0) cursor.getString(dataCol) else null
+                    val fileFromPath = dataPath?.takeIf { it.isNotBlank() }?.let { File(it) }
+                    val displayName = rawDisplayName
+                        ?: fileFromPath?.name?.takeIf { it.isNotBlank() }
+                        ?: "${rawTitle ?: "Untitled Video"}.mp4"
+                    val resolvedTitle = rawDisplayName?.substringBeforeLast('.')?.takeIf { it.isNotBlank() }
+                        ?: fileFromPath?.nameWithoutExtension?.takeIf { it.isNotBlank() }
+                        ?: displayName.substringBeforeLast('.').takeIf { it.isNotBlank() }
+                        ?: rawTitle
+                        ?: "Untitled Video"
                     val mediaStoreDuration = cursor.getLong(durationCol)
                     val duration = when {
                         mediaStoreDuration > 0L -> mediaStoreDuration
@@ -661,7 +677,6 @@ class VideoRepository(private val context: Context) {
                     val rotationDegrees = if (orientationCol >= 0) cursor.getInt(orientationCol) else 0
                     val mediaVolumeName = if (volumeNameCol >= 0) cursor.getString(volumeNameCol) else null
                     val mimeType = cursor.getString(mimeCol) ?: "video/mp4"
-                    val dataPath = if (dataCol >= 0) cursor.getString(dataCol) else null
                     val rawRelPath = if (relPathCol >= 0) cursor.getString(relPathCol) else null
 
                     if (!dataPath.isNullOrBlank() &&
@@ -718,11 +733,11 @@ class VideoRepository(private val context: Context) {
                     val resolvedWidth = width
                     val resolvedHeight = height
                     val is4k = maxOf(resolvedWidth, resolvedHeight) >= 3840 ||
-                        rawTitle.contains("4K", ignoreCase = true) ||
+                        resolvedTitle.contains("4K", ignoreCase = true) ||
                         displayName.contains("2160p", ignoreCase = true)
                     val fps = when {
-                        rawTitle.contains("23.98") || displayName.contains("23.98") -> 23.98f
-                        rawTitle.contains("60") || displayName.contains("60fps") -> 60f
+                        resolvedTitle.contains("23.98") || displayName.contains("23.98") -> 23.98f
+                        resolvedTitle.contains("60") || displayName.contains("60fps") -> 60f
                         is4k -> 24f
                         else -> 23.98f
                     }
@@ -763,7 +778,7 @@ class VideoRepository(private val context: Context) {
                             VideoItem(
                                 id = id,
                                 uri = contentUri,
-                                title = rawTitle,
+                                title = resolvedTitle,
                                 displayName = displayName,
                                 durationMs = duration,
                                 sizeBytes = size,
@@ -812,16 +827,28 @@ class VideoRepository(private val context: Context) {
                 item
             } else {
                 val retriever = MediaMetadataRetriever()
-                try {
-                    retriever.setDataSource(context, item.uri)
-                    val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                        ?.toLongOrNull() ?: 0L
-                    val retW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                        ?.toIntOrNull() ?: item.width
-                    val retH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                        ?.toIntOrNull() ?: item.height
-                    val retRot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-                        ?.toIntOrNull() ?: item.rotationDegrees
+                runCatching {
+                    if (item.isVaultItem && !item.vaultFilePath.isNullOrBlank()) {
+                        retriever.setDataSource(item.vaultFilePath)
+                    } else {
+                        retriever.setDataSource(context, item.uri)
+                    }
+                    val durMs = runCatching {
+                        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                            ?.toLongOrNull() ?: 0L
+                    }.getOrDefault(0L)
+                    val retW = runCatching {
+                        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                            ?.toIntOrNull() ?: item.width
+                    }.getOrDefault(item.width)
+                    val retH = runCatching {
+                        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                            ?.toIntOrNull() ?: item.height
+                    }.getOrDefault(item.height)
+                    val retRot = runCatching {
+                        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                            ?.toIntOrNull() ?: item.rotationDegrees
+                    }.getOrDefault(item.rotationDegrees)
                     if (durMs > 0L && item.durationMs <= 0L) {
                         extractedDurations[item.id] = durMs
                     }
@@ -831,9 +858,8 @@ class VideoRepository(private val context: Context) {
                         height = if (retH > 0) retH else item.height,
                         rotationDegrees = retRot
                     )
-                } catch (_: Exception) {
-                    item
-                } finally {
+                }.getOrElse { item }
+                .also {
                     runCatching { retriever.release() }
                 }
             }
@@ -856,21 +882,29 @@ class VideoRepository(private val context: Context) {
         if (!needsLookup) return@withContext video
 
         val retriever = MediaMetadataRetriever()
-        try {
+        runCatching {
             if (video.isVaultItem && !video.vaultFilePath.isNullOrBlank()) {
                 retriever.setDataSource(video.vaultFilePath)
             } else {
                 retriever.setDataSource(context, video.uri)
             }
-            val retW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                ?.toIntOrNull() ?: video.width
-            val retH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                ?.toIntOrNull() ?: video.height
-            val retRot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-                ?.toIntOrNull() ?: video.rotationDegrees
+            val retW = runCatching {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                    ?.toIntOrNull() ?: video.width
+            }.getOrDefault(video.width)
+            val retH = runCatching {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                    ?.toIntOrNull() ?: video.height
+            }.getOrDefault(video.height)
+            val retRot = runCatching {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                    ?.toIntOrNull() ?: video.rotationDegrees
+            }.getOrDefault(video.rotationDegrees)
             val durMs = if (video.durationMs <= 0L) {
-                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                    ?.toLongOrNull() ?: video.durationMs
+                runCatching {
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull() ?: video.durationMs
+                }.getOrDefault(video.durationMs)
             } else {
                 video.durationMs
             }
@@ -880,49 +914,233 @@ class VideoRepository(private val context: Context) {
                 height = if (retH > 0) retH else video.height,
                 rotationDegrees = retRot
             )
-        } catch (_: Exception) {
-            video
-        } finally {
+        }.getOrElse { video }
+        .also {
             runCatching { retriever.release() }
         }
     }
 
-    suspend fun renameVideo(video: VideoItem, newBaseName: String): RenameVideoResult = withContext(Dispatchers.IO) {
+    suspend fun renameVideo(video: VideoItem, newBaseName: String): RenameVideoResult {
+        return when (val detailed = renameVideoDetailed(video, newBaseName)) {
+            is RenameVideoDetailedResult.Success -> RenameVideoResult.Success
+            is RenameVideoDetailedResult.RequiresWritePermission ->
+                RenameVideoResult.RequiresWritePermission(detailed.intentSender)
+            is RenameVideoDetailedResult.Error -> RenameVideoResult.Error(detailed.message)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun queryVideoFilePath(uri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.Video.Media.DATA),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
+                    if (idx >= 0) cursor.getString(idx)?.takeIf { it.isNotBlank() } else null
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun scanFilePathAndAwaitUri(newPath: String, oldPath: String? = null): Uri? {
+        val paths = listOfNotNull(
+            newPath.takeIf { it.isNotBlank() },
+            oldPath?.takeIf { it.isNotBlank() && it != newPath }
+        ).distinct().toTypedArray()
+        if (paths.isEmpty()) return null
+
+        return withTimeoutOrNull(1800L) {
+            suspendCancellableCoroutine { continuation ->
+                val remaining = AtomicInteger(paths.size)
+                var matchedNewUri: Uri? = null
+                try {
+                    MediaScannerConnection.scanFile(
+                        context,
+                        paths,
+                        null
+                    ) { scannedPath, uri ->
+                        if (scannedPath == newPath && uri != null) {
+                            matchedNewUri = uri
+                        }
+                        if (remaining.decrementAndGet() <= 0 && continuation.isActive) {
+                            continuation.resume(matchedNewUri)
+                        }
+                    }
+                } catch (_: Exception) {
+                    if (continuation.isActive) {
+                        continuation.resume(matchedNewUri)
+                    }
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    suspend fun renameVideoDetailed(
+        video: VideoItem,
+        newBaseName: String
+    ): RenameVideoDetailedResult = withContext(Dispatchers.IO) {
         val cleaned = newBaseName.trim().replace("/", "_")
         if (cleaned.isEmpty()) {
-            return@withContext RenameVideoResult.Error("Filename cannot be empty.")
+            return@withContext RenameVideoDetailedResult.Error("Filename cannot be empty.")
         }
-        val ext = video.displayName.substringAfterLast('.', "mp4")
+        val ext = video.displayName.substringAfterLast('.', "").ifBlank {
+            video.filePath?.let { File(it).extension }?.ifBlank { null } ?: "mp4"
+        }
         val targetDisplayName = if (cleaned.endsWith(".$ext", ignoreCase = true)) {
             cleaned
         } else {
             "$cleaned.$ext"
         }
+        val targetTitle = targetDisplayName.substringBeforeLast('.', targetDisplayName)
+
+        val resolvedOldPath = video.filePath?.takeIf { it.isNotBlank() } ?: queryVideoFilePath(video.uri)
+        val expectedNewPath = resolvedOldPath?.let { oldPath ->
+            File(oldPath).parentFile?.let { File(it, targetDisplayName).absolutePath }
+        }
+        val videoCollection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        } else {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
 
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, targetDisplayName)
-            put(MediaStore.Video.Media.TITLE, cleaned.substringBeforeLast('.'))
+            put(MediaStore.Video.Media.TITLE, targetTitle)
         }
 
-        return@withContext try {
+        suspend fun finalizeRenamedMediaStoreState(
+            resolvedFilePath: String?,
+            oldPath: String?
+        ): VideoItem {
+            val scannedUri = if (!resolvedFilePath.isNullOrBlank()) {
+                scanFilePathAndAwaitUri(resolvedFilePath, oldPath)
+            } else {
+                null
+            }
+            val scannedId = scannedUri?.let { runCatching { ContentUris.parseId(it) }.getOrNull() }
+                ?.takeIf { it > 0L }
+            val finalId = scannedId ?: video.id
+            val finalUri = if (scannedId != null && scannedId != video.id) {
+                ContentUris.withAppendedId(videoCollection, scannedId)
+            } else {
+                video.uri
+            }
+            // Ensure MediaStore retains both DISPLAY_NAME and TITLE (without extension) after media scan
+            runCatching {
+                context.contentResolver.update(
+                    finalUri,
+                    ContentValues().apply {
+                        put(MediaStore.Video.Media.DISPLAY_NAME, targetDisplayName)
+                        put(MediaStore.Video.Media.TITLE, targetTitle)
+                    },
+                    null,
+                    null
+                )
+            }
+            return video.copy(
+                id = finalId,
+                uri = finalUri,
+                title = targetTitle,
+                displayName = targetDisplayName,
+                filePath = resolvedFilePath ?: video.filePath,
+                dateModifiedSec = System.currentTimeMillis() / 1000L
+            )
+        }
+
+        fun tryPhysicalRenameFallback(): String? {
+            if (resolvedOldPath.isNullOrBlank() || expectedNewPath.isNullOrBlank()) return null
+            if (resolvedOldPath == expectedNewPath) return expectedNewPath
+            val oldFile = File(resolvedOldPath)
+            val newFile = File(expectedNewPath)
+            if (newFile.exists() && !oldFile.exists()) return expectedNewPath
+            if (oldFile.exists() && !newFile.exists() && runCatching { oldFile.renameTo(newFile) }.getOrDefault(false)) {
+                return expectedNewPath
+            }
+            return null
+        }
+
+        return@withContext runCatching {
             val updated = context.contentResolver.update(video.uri, values, null, null)
             if (updated > 0) {
-                RenameVideoResult.Success
+                val postUpdatePath = queryVideoFilePath(video.uri)
+                val physicalFallbackPath = if (
+                    !resolvedOldPath.isNullOrBlank() &&
+                    !expectedNewPath.isNullOrBlank() &&
+                    resolvedOldPath != expectedNewPath
+                ) {
+                    val oldFile = File(resolvedOldPath)
+                    val newFile = File(expectedNewPath)
+                    if (oldFile.exists() && !newFile.exists()) {
+                        if (runCatching { oldFile.renameTo(newFile) }.getOrDefault(false)) {
+                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                                runCatching {
+                                    context.contentResolver.update(
+                                        video.uri,
+                                        ContentValues().apply {
+                                            put(MediaStore.Video.Media.DATA, expectedNewPath)
+                                        },
+                                        null,
+                                        null
+                                    )
+                                }
+                            }
+                            expectedNewPath
+                        } else {
+                            null
+                        }
+                    } else if (newFile.exists()) {
+                        expectedNewPath
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+                val finalPath = physicalFallbackPath
+                    ?: postUpdatePath?.takeIf { File(it).exists() }
+                    ?: expectedNewPath?.takeIf { File(it).exists() }
+                    ?: postUpdatePath
+                    ?: expectedNewPath
+                val updatedVideo = finalizeRenamedMediaStoreState(finalPath, resolvedOldPath)
+                RenameVideoDetailedResult.Success(updatedVideo)
             } else {
-                RenameVideoResult.Error("Unable to rename video.")
+                val renamedPath = tryPhysicalRenameFallback()
+                if (renamedPath != null) {
+                    val updatedVideo = finalizeRenamedMediaStoreState(renamedPath, resolvedOldPath)
+                    RenameVideoDetailedResult.Success(updatedVideo)
+                } else {
+                    RenameVideoDetailedResult.Error("Unable to rename video.")
+                }
             }
-        } catch (_: SecurityException) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val pi: PendingIntent = MediaStore.createWriteRequest(
-                    context.contentResolver,
-                    listOf(video.uri)
-                )
-                RenameVideoResult.RequiresWritePermission(pi.intentSender)
+        }.getOrElse { e ->
+            if (e is SecurityException && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val hasAllFiles = runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+                val renamedPath = if (hasAllFiles) tryPhysicalRenameFallback() else null
+                if (renamedPath != null) {
+                    val updatedVideo = finalizeRenamedMediaStoreState(renamedPath, resolvedOldPath)
+                    RenameVideoDetailedResult.Success(updatedVideo)
+                } else {
+                    runCatching {
+                        val pi: PendingIntent = MediaStore.createWriteRequest(
+                            context.contentResolver,
+                            listOf(video.uri)
+                        )
+                        RenameVideoDetailedResult.RequiresWritePermission(pi.intentSender)
+                    }.getOrElse {
+                        RenameVideoDetailedResult.Error("Permission denied to rename this file.")
+                    }
+                }
             } else {
-                RenameVideoResult.Error("Permission denied to rename this file.")
+                RenameVideoDetailedResult.Error(e.localizedMessage ?: "Rename failed.")
             }
-        } catch (e: Exception) {
-            RenameVideoResult.Error(e.localizedMessage ?: "Rename failed.")
         }
     }
 
@@ -972,9 +1190,8 @@ class VideoRepository(private val context: Context) {
             if (inserted != null) {
                 copiedCount++
                 var deleted = false
-                try {
+                runCatching {
                     deleted = context.contentResolver.delete(video.uri, null, null) > 0
-                } catch (_: SecurityException) {
                 }
                 if (!deleted) {
                     pendingDeleteUris.add(video.uri)
@@ -987,21 +1204,25 @@ class VideoRepository(private val context: Context) {
         }
 
         if (pendingDeleteUris.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val pi: PendingIntent = MediaStore.createDeleteRequest(
-                context.contentResolver,
-                pendingDeleteUris
-            )
-            return@withContext BatchFileOperationResult.RequiresDeleteConfirmation(
-                processedCount = copiedCount,
-                deleteIntentSender = pi.intentSender
-            )
+            val pi = runCatching {
+                MediaStore.createDeleteRequest(
+                    context.contentResolver,
+                    pendingDeleteUris
+                )
+            }.getOrNull()
+            if (pi != null) {
+                return@withContext BatchFileOperationResult.RequiresDeleteConfirmation(
+                    processedCount = copiedCount,
+                    deleteIntentSender = pi.intentSender
+                )
+            }
         }
 
         BatchFileOperationResult.Completed(copiedCount)
     }
 
     private fun insertVideoCopyToMediaStore(video: VideoItem, cleanRelativePath: String): Uri? {
-        return try {
+        return runCatching {
             val resolver = context.contentResolver
             val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -1026,10 +1247,10 @@ class VideoRepository(private val context: Context) {
                 }
             }
 
-            val destUri = resolver.insert(collection, values) ?: return null
+            val destUri = resolver.insert(collection, values) ?: return@runCatching null
             val input = resolver.openInputStream(video.uri) ?: run {
                 runCatching { resolver.delete(destUri, null, null) }
-                return null
+                return@runCatching null
             }
             input.use { inStream ->
                 resolver.openOutputStream(destUri)?.use { outStream ->
@@ -1040,13 +1261,10 @@ class VideoRepository(private val context: Context) {
                 val publishValues = ContentValues().apply {
                     put(MediaStore.Video.Media.IS_PENDING, 0)
                 }
-                resolver.update(destUri, publishValues, null, null)
+                runCatching { resolver.update(destUri, publishValues, null, null) }
             }
             destUri
-        } catch (e: Exception) {
-            e.printStackTrace()
-            null
-        }
+        }.getOrNull()
     }
 
     /**

@@ -888,6 +888,7 @@ fun LiquidGlassBottomNavPill(
     }
 
     val tabSlotWidth = 118.dp
+    val pillTotalWidth = tabSlotWidth * MainNavTab.entries.size + 10.dp
     val selectedTabIndex = MainNavTab.entries.indexOf(selectedTab).coerceAtLeast(0)
     val indicatorOffsetX by animateDpAsState(
         targetValue = tabSlotWidth * selectedTabIndex,
@@ -915,6 +916,7 @@ fun LiquidGlassBottomNavPill(
             baseBackgroundColor = frostedCapsuleTint,
             specularOverlayBrush = innerCapsuleGloss,
             modifier = Modifier
+                .width(pillTotalWidth)
                 .height(58.dp)
                 .testTag("floating_bottom_nav_pill")
         ) {

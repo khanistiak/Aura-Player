@@ -306,20 +306,26 @@ private fun MxInlineStepperRow(
         Text(
             text = label,
             color = Color.White,
-            fontSize = 14.sp,
+            fontSize = 13.sp,
             fontWeight = FontWeight.Normal,
             style = TextStyle(shadow = MxTextDropShadow),
-            modifier = Modifier.weight(1f)
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp)
         )
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(34.dp)
+                    .width(30.dp)
+                    .height(32.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color.White.copy(alpha = 0.12f))
                     .border(0.7.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(8.dp))
@@ -337,28 +343,31 @@ private fun MxInlineStepperRow(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .widthIn(min = 68.dp)
-                    .height(34.dp)
+                    .widthIn(min = 62.dp)
+                    .height(32.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .background(Color.White.copy(alpha = 0.14f))
                     .border(0.7.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(6.dp))
                     .clickable(onClick = onReset)
-                    .padding(horizontal = 8.dp)
+                    .padding(horizontal = 6.dp)
                     .then(if (badgeTag.isNotEmpty()) Modifier.testTag(badgeTag) else Modifier)
             ) {
                 Text(
                     text = valueText,
                     color = Color.White,
-                    fontSize = 12.5.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
 
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(34.dp)
+                    .width(30.dp)
+                    .height(32.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color.White.copy(alpha = 0.12f))
                     .border(0.7.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(8.dp))
@@ -391,6 +400,8 @@ fun AudioTrackDrawerContent(
     useSwAudioDecoder: Boolean,
     audioSyncOffsetMs: Int,
     stereoMode: StereoMode = StereoMode.STEREO,
+    selectedAudioGroupIdx: Int = -1,
+    selectedAudioTrackIdx: Int = -1,
     onSelectTrack: (AudioTrackUiModel) -> Unit,
     onSelectDefaultAudio: () -> Unit = {},
     onDisableAudio: () -> Unit,
@@ -402,7 +413,8 @@ fun AudioTrackDrawerContent(
 ) {
     Column(
         modifier = Modifier
-            .fillMaxSize()
+            .fillMaxHeight()
+            .fillMaxWidth()
             .testTag("audio_track_drawer")
     ) {
         Text(
@@ -421,7 +433,7 @@ fun AudioTrackDrawerContent(
                 .verticalScroll(rememberScrollState())
         ) {
             if (tracks.isEmpty()) {
-                val defaultSelected = !isAudioDisabled
+                val defaultSelected = !isAudioDisabled && (selectedAudioTrackIdx == -1 || selectedAudioGroupIdx == -1)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
@@ -450,7 +462,7 @@ fun AudioTrackDrawerContent(
                 }
             } else {
                 tracks.forEach { track ->
-                    val selected = !isAudioDisabled && track.isSelected
+                    val selected = !isAudioDisabled && (track.isSelected || (track.groupIndex == selectedAudioGroupIdx && track.trackIndex == selectedAudioTrackIdx))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier

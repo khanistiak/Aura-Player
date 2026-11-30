@@ -340,14 +340,78 @@ class ExampleRobolectricTest {
         assertTrue(resultsBn.isNotEmpty() && resultsBn.first().languageLabel.contains("Bengali"))
         assertTrue(resultsHi.isNotEmpty() && resultsHi.first().languageLabel.contains("Hindi"))
 
-        val (_, downloadedFile) = OpenSubtitlesHelper.downloadSubtitleToCache(
-            context = context,
-            result = resultsEn.first(),
-            videoTitle = "Cyberpunk 2077"
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(0), 0)
+        server.createContext("/subtitle.srt") { exchange ->
+            val response = "1\n00:00:01,000 --> 00:00:04,000\nReal dialogue subtitle test line\n\n"
+            exchange.sendResponseHeaders(200, response.length.toLong())
+            exchange.responseBody.use { it.write(response.toByteArray(Charsets.UTF_8)) }
+        }
+        server.start()
+        val port = server.address.port
+        val testUrl = "http://127.0.0.1:$port/subtitle.srt"
+
+        val mockResult = OnlineSubtitleResult(
+            id = "test_1",
+            title = "Cyberpunk.2077.en.srt",
+            languageCode = "en",
+            languageLabel = "English",
+            releaseGroup = "Test Sync",
+            rating = "9.9",
+            downloadUrl = testUrl
         )
-        assertTrue(downloadedFile.exists())
-        assertTrue(downloadedFile.name.endsWith(".srt"))
-        assertEquals("subtitles", downloadedFile.parentFile?.name)
+
+        try {
+            val (_, downloadedFile) = OpenSubtitlesHelper.downloadSubtitleToCache(
+                context = context,
+                result = mockResult,
+                videoTitle = "Cyberpunk 2077"
+            )
+            assertTrue(downloadedFile.exists())
+            assertTrue(downloadedFile.name.endsWith(".srt"))
+            assertEquals("subtitles", downloadedFile.parentFile?.name)
+            assertTrue(downloadedFile.readText().contains("Real dialogue subtitle test line"))
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `open subtitles helper throws error on html content`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(0), 0)
+        server.createContext("/error.html") { exchange ->
+            val response = "<!DOCTYPE html><html><body>Error 404</body></html>"
+            exchange.sendResponseHeaders(200, response.length.toLong())
+            exchange.responseBody.use { it.write(response.toByteArray(Charsets.UTF_8)) }
+        }
+        server.start()
+        val port = server.address.port
+        val testUrl = "http://127.0.0.1:$port/error.html"
+
+        val mockResult = OnlineSubtitleResult(
+            id = "test_err",
+            title = "Error.srt",
+            languageCode = "en",
+            languageLabel = "English",
+            releaseGroup = "Test",
+            rating = "0.0",
+            downloadUrl = testUrl
+        )
+
+        var thrown = false
+        try {
+            OpenSubtitlesHelper.downloadSubtitleToCache(
+                context = context,
+                result = mockResult,
+                videoTitle = "Error Test"
+            )
+        } catch (e: Exception) {
+            thrown = true
+            assertTrue(e.message?.contains("HTML") == true)
+        } finally {
+            server.stop(0)
+        }
+        assertTrue(thrown)
     }
 
     @Test

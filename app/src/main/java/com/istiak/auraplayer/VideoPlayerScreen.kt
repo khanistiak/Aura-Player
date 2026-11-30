@@ -30,9 +30,11 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Rational
 import android.util.TypedValue
+import android.view.KeyEvent
 import android.view.PixelCopy
 import android.view.SurfaceView
 import android.view.TextureView
+import android.view.Window
 import android.view.WindowManager
 import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
@@ -659,6 +661,8 @@ fun VideoPlayerScreen(
     var centerBanner by remember { mutableStateOf<CenterBannerState?>(null) }
     var lastDisplayedBanner by remember { mutableStateOf<CenterBannerState?>(null) }
     var leftEdgeVolumeVisible by remember { mutableStateOf(false) }
+    var isVolumeDragActive by remember { mutableStateOf(false) }
+    var hardwareVolumeHudTick by remember { mutableIntStateOf(0) }
     var rightEdgeBrightnessVisible by remember { mutableStateOf(false) }
 
     fun showCenterToast(message: String) {
@@ -870,7 +874,11 @@ fun VideoPlayerScreen(
         val hwFraction = clamped.coerceIn(0f, 1.0f)
         val newHwVol = (hwFraction * maxVol).roundToInt().coerceIn(0, maxVol)
         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, newHwVol, 0)
-        isMuted = newHwVol == 0 && clamped <= 0.01f
+        val mutedNow = newHwVol == 0 && clamped <= 0.01f
+        isMuted = mutedNow
+        if (!mutedNow && exoPlayer.volume == 0f) {
+            exoPlayer.volume = 1f
+        }
 
         // 100% -> 200% progressively applies 0 mB up to +1500 mB via LoudnessEnhancer
         val boostFraction = (clamped - 1.0f).coerceIn(0f, 1.0f)
@@ -879,6 +887,68 @@ fun VideoPlayerScreen(
             audioFxBundle.third?.let { enhancer ->
                 enhancer.enabled = true
                 enhancer.setTargetGain(targetGainMb)
+            }
+        }
+    }
+
+    fun handleHardwareVolumeKey(event: KeyEvent): Boolean {
+        if (isInPipMode) return false
+        val keyCode = event.keyCode
+        if (keyCode != KeyEvent.KEYCODE_VOLUME_UP && keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            return false
+        }
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            val stepPercent = 5
+            val deltaPercent = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) stepPercent else -stepPercent
+            val currentPercent = (volumeFraction * 100f).roundToInt().coerceIn(0, 200)
+            val nextPercent = (currentPercent + deltaPercent).coerceIn(0, 200)
+            applyVolumeAndSoftwareBoost(nextPercent / 100f)
+            leftEdgeVolumeVisible = true
+            hardwareVolumeHudTick++
+        }
+        // Consume both ACTION_DOWN (including hold-to-repeat) and ACTION_UP to suppress system volume UI
+        return true
+    }
+
+    val latestHandleHardwareVolumeKey by rememberUpdatedState<(KeyEvent) -> Boolean> { event ->
+        handleHardwareVolumeKey(event)
+    }
+
+    DisposableEffect(activity) {
+        val mainActivity = activity as? MainActivity
+        if (mainActivity != null) {
+            mainActivity.setPlayerVolumeKeyHandler { event ->
+                latestHandleHardwareVolumeKey(event)
+            }
+            onDispose {
+                mainActivity.setPlayerVolumeKeyHandler(null)
+            }
+        } else {
+            val window = activity?.window
+            val originalCallback = window?.callback
+            if (window != null && originalCallback != null) {
+                window.callback = object : Window.Callback by originalCallback {
+                    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                        if (latestHandleHardwareVolumeKey(event)) return true
+                        return originalCallback.dispatchKeyEvent(event)
+                    }
+                }
+                onDispose {
+                    if (window.callback !== originalCallback) {
+                        window.callback = originalCallback
+                    }
+                }
+            } else {
+                onDispose {}
+            }
+        }
+    }
+
+    LaunchedEffect(hardwareVolumeHudTick, isVolumeDragActive) {
+        if (hardwareVolumeHudTick > 0 && !isVolumeDragActive && leftEdgeVolumeVisible) {
+            delay(1500L)
+            if (!isVolumeDragActive) {
+                leftEdgeVolumeVisible = false
             }
         }
     }
@@ -1265,9 +1335,17 @@ fun VideoPlayerScreen(
                     showOnlineSubtitleDialog = false
                     showLeaveConfirmDialog = false
                     leftEdgeVolumeVisible = false
+                    isVolumeDragActive = false
                     rightEdgeBrightnessVisible = false
                     centerBanner = null
                 } else if (wasInPip) {
+                    val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    val hwFraction = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+                    if (volumeFraction <= 1.0f || hwFraction < 0.99f) {
+                        volumeFraction = hwFraction
+                        isMuted = curVol == 0
+                    }
                     isControlsVisible = true
                     lastInteractionTick++
                 }
@@ -1473,6 +1551,19 @@ fun VideoPlayerScreen(
                 audioTracks = parsedAudio
                 subtitleTracks = parsedSubs
 
+                if (selectedAudioGroupIdx >= 0 && selectedAudioTrackIdx >= 0) {
+                    val audioGroup = tracks.groups.getOrNull(selectedAudioGroupIdx)
+                    if (audioGroup != null && selectedAudioTrackIdx in 0 until audioGroup.length) {
+                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                            .buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                            .setOverrideForType(
+                                TrackSelectionOverride(audioGroup.mediaTrackGroup, selectedAudioTrackIdx)
+                            )
+                            .build()
+                    }
+                }
+
                 val pendingLabel = pendingExternalSubtitleLabel
                 if (pendingLabel != null) {
                     val matchedExternal = parsedSubs.lastOrNull { it.label == pendingLabel }
@@ -1497,6 +1588,8 @@ fun VideoPlayerScreen(
                     hasAppliedRememberedTracks = true
                     val mem = rememberedMemory
                     if (mem != null) {
+                        selectedAudioGroupIdx = mem.selectedAudioGroupIndex
+                        selectedAudioTrackIdx = mem.selectedAudioTrackIndex
                         val audioGroup = tracks.groups.getOrNull(mem.selectedAudioGroupIndex)
                         if (audioGroup != null && mem.selectedAudioTrackIndex in 0 until audioGroup.length) {
                             exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
@@ -1532,6 +1625,24 @@ fun VideoPlayerScreen(
                 if (exoPlayer.duration > 0) {
                     durationMs = exoPlayer.duration
                     chapters = buildVideoChapters(exoPlayer.mediaMetadata, durationMs, latestCombinedRawChapters)
+                }
+                if (playbackState == Player.STATE_READY) {
+                    val currentTracks = exoPlayer.currentTracks
+                    val audioGroup = currentTracks.groups.getOrNull(selectedAudioGroupIdx)
+                    if (selectedAudioGroupIdx >= 0 && selectedAudioTrackIdx >= 0 && audioGroup != null && selectedAudioTrackIdx in 0 until audioGroup.length) {
+                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                            .buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                            .setOverrideForType(
+                                TrackSelectionOverride(audioGroup.mediaTrackGroup, selectedAudioTrackIdx)
+                            )
+                            .build()
+                    } else if (!isAudioDisabled) {
+                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                            .buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                            .build()
+                    }
                 }
                 if (playbackState == Player.STATE_ENDED) {
                     val completedPos = exoPlayer.duration.takeIf { it > 0L }
@@ -2131,6 +2242,7 @@ fun VideoPlayerScreen(
                                             // Extends up to 2.0f (200% Software Volume Boost via LoudnessEnhancer)
                                             val delta = (-pan.y / (heightPx * 0.72f)) * 2.0f
                                             applyVolumeAndSoftwareBoost(volumeFraction + delta)
+                                            isVolumeDragActive = true
                                             leftEdgeVolumeVisible = true
                                             event.changes.forEach { if (it.positionChanged()) it.consume() }
                                         }
@@ -2181,6 +2293,7 @@ fun VideoPlayerScreen(
                             }
                         }
                         if (gestureType == ActiveGestureType.VOLUME) {
+                            isVolumeDragActive = false
                             leftEdgeVolumeVisible = false
                             lastInteractionTick++
                         }
@@ -3692,6 +3805,8 @@ fun VideoPlayerScreen(
                         useSwAudioDecoder = useSwAudioDecoder,
                         audioSyncOffsetMs = audioSyncOffsetMs,
                         stereoMode = stereoMode,
+                        selectedAudioGroupIdx = selectedAudioGroupIdx,
+                        selectedAudioTrackIdx = selectedAudioTrackIdx,
                         onSelectTrack = { track ->
                             isAudioDisabled = false
                             exoPlayer.volume = if (isMuted) 0f else 1f
@@ -3705,7 +3820,7 @@ fun VideoPlayerScreen(
                                     .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, track.trackIndex))
                                     .build()
                             }
-                            audioTracks = audioTracks.map { it.copy(isSelected = it.id == track.id) }
+                            audioTracks = audioTracks.map { it.copy(isSelected = it.groupIndex == track.groupIndex && it.trackIndex == track.trackIndex) }
                             persistCurrentVideoMemory()
                             showCenterToast("Audio: ${track.label}")
                             activeDrawer = PlayerDrawerType.NONE
@@ -3941,18 +4056,23 @@ fun VideoPlayerScreen(
             onDismiss = { showOnlineSubtitleDialog = false },
             onSelectAndDownload = { chosenResult ->
                 coroutineScope.launch {
-                    val (downloadedUri, downloadedFile) = OpenSubtitlesHelper.downloadSubtitleToCache(
-                        context = context,
-                        result = chosenResult,
-                        videoTitle = currentVideo.displayName
-                    )
-                    showOnlineSubtitleDialog = false
-                    attachSubtitleUriToPlayer(
-                        subUri = downloadedUri,
-                        subMime = MimeTypes.APPLICATION_SUBRIP,
-                        subLabel = "${chosenResult.languageLabel} (${downloadedFile.name})",
-                        localPath = downloadedFile.absolutePath
-                    )
+                    try {
+                        val (downloadedUri, downloadedFile) = OpenSubtitlesHelper.downloadSubtitleToCache(
+                            context = context,
+                            result = chosenResult,
+                            videoTitle = currentVideo.displayName
+                        )
+                        showOnlineSubtitleDialog = false
+                        attachSubtitleUriToPlayer(
+                            subUri = downloadedUri,
+                            subMime = MimeTypes.APPLICATION_SUBRIP,
+                            subLabel = "${chosenResult.languageLabel} (${downloadedFile.name})",
+                            localPath = downloadedFile.absolutePath
+                        )
+                        showCenterToast("Downloaded: ${chosenResult.title}")
+                    } catch (e: Exception) {
+                        showCenterToast("Subtitle download failed: ${e.localizedMessage ?: "Unknown error"}")
+                    }
                 }
             }
         )

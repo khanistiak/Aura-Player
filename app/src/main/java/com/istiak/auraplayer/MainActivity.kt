@@ -15,6 +15,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Patterns
 import android.util.Rational
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -27,8 +28,13 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,17 +51,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarData
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -73,10 +84,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -94,6 +108,7 @@ import com.istiak.auraplayer.ui.components.LocalFrostedBackdropState
 import com.istiak.auraplayer.ui.theme.AuraPlayerTheme
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -198,6 +213,41 @@ class MainActivity : FragmentActivity() {
     private var pipAspectRatio: Rational = Rational(16, 9)
     private val showUpdateSheetRequestState = mutableStateOf(false)
     private val incomingVideoRequestState = mutableStateOf<IncomingVideoRequest?>(null)
+    private var playerVolumeKeyHandler: ((KeyEvent) -> Boolean)? = null
+
+    fun setPlayerVolumeKeyHandler(handler: ((KeyEvent) -> Boolean)?) {
+        playerVolumeKeyHandler = handler
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val keyCode = event.keyCode
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            playerVolumeKeyHandler?.invoke(event) == true
+        ) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            event != null &&
+            playerVolumeKeyHandler?.invoke(event) == true
+        ) {
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            event != null &&
+            playerVolumeKeyHandler?.invoke(event) == true
+        ) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
 
     private fun processIncomingIntent(incomingIntent: Intent?) {
         if (incomingIntent == null) return
@@ -788,10 +838,77 @@ fun AuraPlayerApp(
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             coroutineScope.launch {
-                snackbarHostState.showSnackbar("Updated device media library")
+                runCatching {
+                    snackbarHostState.showSnackbar("Updated device media library")
+                }
             }
         }
+        coroutineScope.launch {
+            withContext(Dispatchers.Main) {
+                selectedVideoIds = emptySet()
+                pendingDeleteVideos = emptyList()
+            }
+            runCatching {
+                refreshAllVideos(autoSeedIfEmpty = false)
+            }
+        }
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    suspend fun handleVideoRenameSuccess(originalVideo: VideoItem, updatedVideo: VideoItem) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val loader = Coil.imageLoader(activity.applicationContext)
+                loader.memoryCache?.clear()
+                loader.diskCache?.remove(originalVideo.uri.toString())
+                loader.diskCache?.remove(updatedVideo.uri.toString())
+            }
+            runCatching {
+                ThumbnailCacheManager.clearMemoryCache()
+                val oldIdToken = originalVideo.id.toString()
+                val newIdToken = updatedVideo.id.toString()
+                ThumbnailCacheManager.getDiskCacheDir(activity)
+                    .listFiles()
+                    ?.filter { file ->
+                        file.name.contains(oldIdToken) || file.name.contains(newIdToken)
+                    }
+                    ?.forEach { it.delete() }
+            }
+        }
+
+        withContext(Dispatchers.Main) {
+            val matchesTarget: (VideoItem) -> Boolean = { item ->
+                item.id == originalVideo.id || item.uri == originalVideo.uri
+            }
+            fun applyUpdatedFields(item: VideoItem): VideoItem {
+                return item.copy(
+                    id = updatedVideo.id,
+                    uri = updatedVideo.uri,
+                    title = updatedVideo.title,
+                    displayName = updatedVideo.displayName,
+                    filePath = updatedVideo.filePath,
+                    dateModifiedSec = updatedVideo.dateModifiedSec
+                )
+            }
+            allVideos = allVideos.map { item ->
+                if (matchesTarget(item)) applyUpdatedFields(item) else item
+            }
+            if (originalVideo.id in selectedVideoIds && updatedVideo.id != originalVideo.id) {
+                selectedVideoIds = (selectedVideoIds - originalVideo.id) + updatedVideo.id
+            }
+            activePlayingVideo = activePlayingVideo?.let { playing ->
+                if (matchesTarget(playing)) applyUpdatedFields(playing) else playing
+            }
+            activePlaylist = activePlaylist.map { item ->
+                if (matchesTarget(item)) applyUpdatedFields(item) else item
+            }
+            mediaInfoTargetVideo = mediaInfoTargetVideo?.let { target ->
+                if (matchesTarget(target)) applyUpdatedFields(target) else target
+            }
+        }
+
         refreshAllVideos(autoSeedIfEmpty = false)
+        snackbarHostState.showSnackbar("Renamed video")
     }
 
     val renameRequestLauncher = rememberLauncherForActivityResult(
@@ -801,15 +918,14 @@ fun AuraPlayerApp(
         pendingRenameRequest = null
         if (result.resultCode == Activity.RESULT_OK && pending != null) {
             coroutineScope.launch {
-                when (val res = videoRepository.renameVideo(pending.first, pending.second)) {
-                    is RenameVideoResult.Success -> {
-                        refreshAllVideos(autoSeedIfEmpty = false)
-                        snackbarHostState.showSnackbar("Renamed video")
+                when (val res = videoRepository.renameVideoDetailed(pending.first, pending.second)) {
+                    is RenameVideoDetailedResult.Success -> {
+                        handleVideoRenameSuccess(pending.first, res.updatedVideo)
                     }
-                    is RenameVideoResult.Error -> {
+                    is RenameVideoDetailedResult.Error -> {
                         snackbarHostState.showSnackbar(res.message)
                     }
-                    is RenameVideoResult.RequiresWritePermission -> {
+                    is RenameVideoDetailedResult.RequiresWritePermission -> {
                         snackbarHostState.showSnackbar("Write permission required to rename")
                     }
                 }
@@ -1040,26 +1156,35 @@ fun AuraPlayerApp(
             val pendingUris = mutableListOf<Uri>()
             for (video in videosToDelete) {
                 var deleted = false
-                try {
+                runCatching {
                     deleted = activity.contentResolver.delete(video.uri, null, null) > 0
-                } catch (_: SecurityException) {
                 }
                 if (deleted) directDeletedCount++ else pendingUris.add(video.uri)
             }
 
             if (pendingUris.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val pi: PendingIntent = MediaStore.createDeleteRequest(
-                    activity.contentResolver,
-                    pendingUris
-                )
-                deleteRequestLauncher.launch(
-                    IntentSenderRequest.Builder(pi.intentSender).build()
-                )
+                runCatching {
+                    val pi: PendingIntent = MediaStore.createDeleteRequest(
+                        activity.contentResolver,
+                        pendingUris
+                    )
+                    deleteRequestLauncher.launch(
+                        IntentSenderRequest.Builder(pi.intentSender).build()
+                    )
+                }
             } else if (directDeletedCount > 0) {
-                refreshAllVideos(autoSeedIfEmpty = false)
+                withContext(Dispatchers.Main) {
+                    selectedVideoIds = emptySet()
+                    pendingDeleteVideos = emptyList()
+                }
+                runCatching {
+                    refreshAllVideos(autoSeedIfEmpty = false)
+                }
                 val msg = if (directDeletedCount == 1) "Deleted \"${videosToDelete.first().displayName}\""
                 else "Deleted $directDeletedCount videos"
-                snackbarHostState.showSnackbar(msg)
+                runCatching {
+                    snackbarHostState.showSnackbar(msg)
+                }
             }
         }
     }
@@ -1070,18 +1195,17 @@ fun AuraPlayerApp(
 
     fun renamePublicVideo(video: VideoItem, newBaseName: String) {
         coroutineScope.launch {
-            when (val res = videoRepository.renameVideo(video, newBaseName)) {
-                is RenameVideoResult.Success -> {
-                    refreshAllVideos(autoSeedIfEmpty = false)
-                    snackbarHostState.showSnackbar("Renamed video")
+            when (val res = videoRepository.renameVideoDetailed(video, newBaseName)) {
+                is RenameVideoDetailedResult.Success -> {
+                    handleVideoRenameSuccess(video, res.updatedVideo)
                 }
-                is RenameVideoResult.RequiresWritePermission -> {
+                is RenameVideoDetailedResult.RequiresWritePermission -> {
                     pendingRenameRequest = video to newBaseName
                     renameRequestLauncher.launch(
                         IntentSenderRequest.Builder(res.intentSender).build()
                     )
                 }
-                is RenameVideoResult.Error -> {
+                is RenameVideoDetailedResult.Error -> {
                     snackbarHostState.showSnackbar(res.message)
                 }
             }
@@ -1341,7 +1465,12 @@ fun AuraPlayerApp(
                         Scaffold(
                             containerColor = Color.Transparent,
                             contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                            snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+                            snackbarHost = {
+                                LiquidGlassCapsuleSnackbarHost(
+                                    hostState = snackbarHostState,
+                                    modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                                )
+                            }
                         ) { paddingValues ->
                             Box(
                                 modifier = Modifier
@@ -1368,7 +1497,12 @@ fun AuraPlayerApp(
                     Scaffold(
                         containerColor = Color.Transparent,
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+                        snackbarHost = {
+                                LiquidGlassCapsuleSnackbarHost(
+                                    hostState = snackbarHostState,
+                                    modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                                )
+                            }
                     ) { paddingValues ->
                         Box(
                             modifier = Modifier
@@ -1390,7 +1524,12 @@ fun AuraPlayerApp(
                     Scaffold(
                         containerColor = Color.Transparent,
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+                        snackbarHost = {
+                                LiquidGlassCapsuleSnackbarHost(
+                                    hostState = snackbarHostState,
+                                    modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                                )
+                            }
                     ) { paddingValues ->
                         Box(
                             modifier = Modifier
@@ -1428,7 +1567,12 @@ fun AuraPlayerApp(
                     Scaffold(
                         containerColor = Color.Transparent,
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+                        snackbarHost = {
+                                LiquidGlassCapsuleSnackbarHost(
+                                    hostState = snackbarHostState,
+                                    modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                                )
+                            }
                     ) { paddingValues ->
                         Box(
                             modifier = Modifier
@@ -1491,7 +1635,12 @@ fun AuraPlayerApp(
                     Scaffold(
                         containerColor = Color.Transparent,
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+                        snackbarHost = {
+                                LiquidGlassCapsuleSnackbarHost(
+                                    hostState = snackbarHostState,
+                                    modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                                )
+                            }
                     ) { paddingValues ->
                         Box(
                             modifier = Modifier
@@ -1535,7 +1684,12 @@ fun AuraPlayerApp(
                     Scaffold(
                         containerColor = Color.Transparent,
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+                        snackbarHost = {
+                                LiquidGlassCapsuleSnackbarHost(
+                                    hostState = snackbarHostState,
+                                    modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                                )
+                            }
                     ) { paddingValues ->
                         Box(
                             modifier = Modifier
@@ -1557,7 +1711,12 @@ fun AuraPlayerApp(
                     Scaffold(
                         containerColor = Color.Transparent,
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+                        snackbarHost = {
+                                LiquidGlassCapsuleSnackbarHost(
+                                    hostState = snackbarHostState,
+                                    modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                                )
+                            }
                     ) { paddingValues ->
                         Box(
                             modifier = Modifier
@@ -1601,7 +1760,12 @@ fun AuraPlayerApp(
                     Scaffold(
                         containerColor = Color.Transparent,
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+                        snackbarHost = {
+                                LiquidGlassCapsuleSnackbarHost(
+                                    hostState = snackbarHostState,
+                                    modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                                )
+                            }
                     ) { paddingValues ->
                         Box(
                             modifier = Modifier
@@ -1696,7 +1860,12 @@ fun AuraPlayerApp(
                     Scaffold(
                         containerColor = Color.Transparent,
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+                        snackbarHost = {
+                                LiquidGlassCapsuleSnackbarHost(
+                                    hostState = snackbarHostState,
+                                    modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                                )
+                            }
                     ) { paddingValues ->
                         Box(
                             modifier = Modifier
@@ -1743,7 +1912,12 @@ fun AuraPlayerApp(
                     Scaffold(
                         containerColor = Color.Transparent,
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+                        snackbarHost = {
+                                LiquidGlassCapsuleSnackbarHost(
+                                    hostState = snackbarHostState,
+                                    modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                                )
+                            }
                     ) { paddingValues ->
                         Box(
                             modifier = Modifier
@@ -1776,7 +1950,12 @@ fun AuraPlayerApp(
                 Scaffold(
                     containerColor = Color.Transparent,
                     contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                    snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+                    snackbarHost = {
+                                LiquidGlassCapsuleSnackbarHost(
+                                    hostState = snackbarHostState,
+                                    modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                                )
+                            }
                 ) { paddingValues ->
                     Box(
                         modifier = Modifier
@@ -1876,9 +2055,11 @@ fun AuraPlayerApp(
                             containerColor = Color.Transparent,
                             contentWindowInsets = WindowInsets(0, 0, 0, 0),
                             snackbarHost = {
-                                SnackbarHost(
+                                LiquidGlassCapsuleSnackbarHost(
                                     hostState = snackbarHostState,
-                                    modifier = Modifier.padding(bottom = 86.dp)
+                                    modifier = Modifier
+                                        .windowInsetsPadding(WindowInsets.navigationBars)
+                                        .padding(bottom = 78.dp)
                                 )
                             }
                         ) { innerPadding ->
@@ -2238,10 +2419,16 @@ fun AuraPlayerApp(
             DeleteConfirmationDialog(
                 videos = targets,
                 onConfirm = {
-                    pendingDeleteVideos = emptyList()
-                    val targetIds = targets.map { it.id }.toSet()
-                    selectedVideoIds = selectedVideoIds - targetIds
-                    deletePublicVideos(targets)
+                    coroutineScope.launch {
+                        withContext(Dispatchers.Main) {
+                            pendingDeleteVideos = emptyList()
+                            val targetIds = targets.map { it.id }.toSet()
+                            selectedVideoIds = selectedVideoIds - targetIds
+                        }
+                        runCatching {
+                            deletePublicVideos(targets)
+                        }
+                    }
                 },
                 onDismiss = { pendingDeleteVideos = emptyList() }
             )
@@ -2364,5 +2551,132 @@ fun AuraPlayerApp(
         ) {
             SplashScreen(onSplashFinished = { showSplash = false })
         }
+    }
+}
+
+@Composable
+private fun LiquidGlassCapsuleSnackbarHost(
+    hostState: SnackbarHostState,
+    modifier: Modifier = Modifier
+) {
+    val currentData = hostState.currentSnackbarData
+    var lastVisibleData by remember { mutableStateOf<SnackbarData?>(null) }
+    if (currentData != null) {
+        lastVisibleData = currentData
+    }
+
+    LaunchedEffect(currentData) {
+        if (currentData != null) {
+            val timeoutMs = when (currentData.visuals.duration) {
+                SnackbarDuration.Short -> 2600L
+                SnackbarDuration.Long -> 5000L
+                SnackbarDuration.Indefinite -> null
+            }
+            if (timeoutMs != null) {
+                delay(timeoutMs)
+                currentData.dismiss()
+            }
+        }
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 12.dp)
+    ) {
+        AnimatedVisibility(
+            visible = currentData != null,
+            enter = fadeIn(animationSpec = tween(durationMillis = 220)) +
+                slideInVertically(
+                    animationSpec = tween(durationMillis = 240),
+                    initialOffsetY = { it / 2 }
+                ) +
+                scaleIn(
+                    animationSpec = tween(durationMillis = 220),
+                    initialScale = 0.92f
+                ),
+            exit = fadeOut(animationSpec = tween(durationMillis = 180)) +
+                slideOutVertically(
+                    animationSpec = tween(durationMillis = 200),
+                    targetOffsetY = { it / 3 }
+                ) +
+                scaleOut(
+                    animationSpec = tween(durationMillis = 180),
+                    targetScale = 0.94f
+                )
+        ) {
+            val dataToRender = currentData ?: lastVisibleData
+            if (dataToRender != null) {
+                LiquidGlassCapsuleToastPill(
+                    message = dataToRender.visuals.message,
+                    onDismiss = { dataToRender.dismiss() }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiquidGlassCapsuleToastPill(
+    message: String,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isDark = LocalExtendedPalette.current.isDark
+    val glassSurfaceColor = if (isDark) Color(0xE6222533) else Color(0xE6181A24)
+    val isDeleteAction = message.startsWith("Deleted", ignoreCase = true) ||
+        message.contains("delete", ignoreCase = true)
+    val badgeIcon = if (isDeleteAction) Icons.Rounded.DeleteOutline else Icons.Rounded.CheckCircle
+    val badgeAccent = if (isDeleteAction) Color(0xFFF87171) else Color(0xFF818CF8)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = modifier
+            .widthIn(max = 380.dp)
+            .shadow(
+                elevation = 12.dp,
+                shape = CircleShape,
+                ambientColor = Color.Black.copy(alpha = 0.35f),
+                spotColor = Color.Black.copy(alpha = 0.45f)
+            )
+            .clip(CircleShape)
+            .background(glassSurfaceColor)
+            .border(
+                width = 1.dp,
+                color = Color.White.copy(alpha = 0.16f),
+                shape = CircleShape
+            )
+            .clickable(onClick = onDismiss)
+            .padding(start = 8.dp, end = 16.dp, top = 7.dp, bottom = 7.dp)
+            .testTag("liquid_glass_capsule_toast")
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .background(badgeAccent.copy(alpha = 0.18f))
+                .border(0.75.dp, badgeAccent.copy(alpha = 0.32f), CircleShape)
+        ) {
+            Icon(
+                imageVector = badgeIcon,
+                contentDescription = null,
+                tint = badgeAccent,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+
+        Text(
+            text = message,
+            color = Color.White,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
     }
 }

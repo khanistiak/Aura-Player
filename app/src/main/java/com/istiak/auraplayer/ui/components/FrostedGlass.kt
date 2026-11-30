@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.SideEffect
@@ -38,6 +39,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,8 +62,8 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
@@ -142,12 +144,11 @@ private const val LIQUID_GLASS_REFRACTION_AGSL = """
             edgeT = clamp(1.0 - (inwardDist / band), 0.0, 1.0);
         }
 
-        // Depth effect: gentle background parallax separation
+        // Depth effect: gentle vertical-only background parallax separation (preserves 1:1 width on wide pills)
         float2 parallaxSample = fragCoord;
         if (depthEffect > 0.001) {
-            float depthScale = 1.0 - (0.025 * depthEffect);
-            float parallaxY = min(resolution.y * 0.055, 4.0) * depthEffect;
-            parallaxSample = center + (fragCoord - center) * depthScale - float2(0.0, parallaxY);
+            float parallaxY = min(resolution.y * 0.04, 3.0) * depthEffect;
+            parallaxSample = fragCoord - float2(0.0, parallaxY);
         }
 
         float lensCurve = edgeT * edgeT;
@@ -203,7 +204,7 @@ class FrostedBackdropState(
     var lazyListState: ScrollableState? by mutableStateOf(null)
     var activeContentLayer: GraphicsLayer? by mutableStateOf(null)
     var recordedContentLayer: GraphicsLayer? = null
-    var hasRecordedContent: Boolean = false
+    var hasRecordedContent: Boolean by mutableStateOf(false)
 
     val redrawTickState: MutableIntState = mutableIntStateOf(0)
     val scrollProgressState: MutableFloatState = mutableFloatStateOf(0f)
@@ -330,7 +331,9 @@ fun Modifier.recordFrostedBackdrop(
                 }
                 if (backdropState != null) {
                     backdropState.recordedContentLayer = targetLayer
-                    backdropState.hasRecordedContent = true
+                    if (!backdropState.hasRecordedContent) {
+                        backdropState.hasRecordedContent = true
+                    }
                 }
                 drawLayer(targetLayer)
             } else {
@@ -518,6 +521,26 @@ fun rememberScrollAwareGlassLayout(
         }
     }
 
+    LaunchedEffect(activeScrollableState, ambientBackdrop) {
+        if (ambientBackdrop == null) return@LaunchedEffect
+        snapshotFlow {
+            when (activeScrollableState) {
+                is LazyListState -> {
+                    (activeScrollableState.firstVisibleItemIndex.toLong() shl 32) or
+                        (activeScrollableState.firstVisibleItemScrollOffset.toLong() and 0xFFFFFFFFL)
+                }
+                is LazyGridState -> {
+                    (activeScrollableState.firstVisibleItemIndex.toLong() shl 32) or
+                        (activeScrollableState.firstVisibleItemScrollOffset.toLong() and 0xFFFFFFFFL)
+                }
+                is ScrollState -> activeScrollableState.value.toLong()
+                else -> 0L
+            }
+        }.collect {
+            ambientBackdrop.redrawTickState.intValue += 1
+        }
+    }
+
     val resolvedPadding = remember(horizontalPadding, topContentPadding, effectiveBottomPadding) {
         PaddingValues(
             start = horizontalPadding,
@@ -667,9 +690,13 @@ fun FrostedGlassSurface(
         glassConfig.enabled
     }
 
-    val effectiveGlassProgress = (glassProgressOverride
-        ?: backdropState?.targetGlassProgress
-        ?: 1f).coerceIn(0f, 1f)
+    val effectiveGlassProgress = if (isFullWidthHeader) {
+        (glassProgressOverride
+            ?: backdropState?.targetGlassProgress
+            ?: 1f).coerceIn(0f, 1f)
+    } else {
+        1f
+    }
 
     // Detect solid fallback surface (e.g., Play button when Liquid glass is OFF)
     val isSolidFallbackCapsule = !isLiveGlassActive &&
@@ -1045,6 +1072,22 @@ fun FrostedGlassSurface(
                             .matchParentSize()
                             .clipToBounds()
                             .graphicsLayer {
+                                // Observe redrawTickState and live scroll state inside graphicsLayer so
+                                // RenderEffect-backed floating capsules invalidate smoothly on every scroll frame.
+                                backdropState?.redrawTickState?.intValue
+                                when (val scrollState = backdropState?.lazyListState) {
+                                    is LazyListState -> {
+                                        scrollState.firstVisibleItemIndex
+                                        scrollState.firstVisibleItemScrollOffset
+                                    }
+                                    is LazyGridState -> {
+                                        scrollState.firstVisibleItemIndex
+                                        scrollState.firstVisibleItemScrollOffset
+                                    }
+                                    is ScrollState -> {
+                                        scrollState.value
+                                    }
+                                }
                                 val layerW = size.width
                                 val layerH = size.height
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -1124,6 +1167,7 @@ fun FrostedGlassSurface(
                                 alpha = layerBackdropAlpha
                             }
                             .drawBehind {
+                                backdropState?.redrawTickState?.intValue
                                 when (val scrollState = backdropState?.lazyListState) {
                                     is LazyListState -> {
                                         scrollState.firstVisibleItemIndex
@@ -1145,79 +1189,61 @@ fun FrostedGlassSurface(
                                     size = size
                                 )
 
-                                // 2 & 3. Clip BOTH background and content layers symmetrically to [0f..size.height]
-                                // so BlurEffect(TileMode.CLAMP) extends evenly to the exact cut-to-cut edge without
-                                // unoccluded background below size.height washing out the bottom of the header.
-                                val bgLayer = backdropState?.backgroundGraphicsLayer
-                                val candidateLayer = contentLayerOverride ?: backdropState?.activeContentLayer
+                                // 2 & 3. Draw background and recorded content layers across full 0f..size.width.
+                                // Only clip inside drawBehind for cut-to-cut full-width headers; floating capsules
+                                // rely on clipToBounds + clip(shape) without premature clipRect or horizontal scale
+                                // so wide pills (such as LiquidGlassBottomNavPill) never clip on the right half.
+                                val state = backdropState
+                                val bgLayer = state?.backgroundGraphicsLayer
+                                val candidateLayer = contentLayerOverride ?: state?.activeContentLayer
                                 val isLayerValid = if (contentLayerOverride != null) {
-                                    backdropState == null || backdropState.hasRecordedContent
+                                    state == null || state.hasRecordedContent
                                 } else {
-                                    backdropState != null &&
-                                        backdropState.hasRecordedContent &&
+                                    state != null &&
+                                        state.hasRecordedContent &&
                                         candidateLayer != null
                                 }
 
-                                drawIntoCanvas { canvas ->
-                                    canvas.save()
-                                    canvas.clipRect(
+                                val depthActive = isLiveGlassActive &&
+                                    glassConfig.depthEffect &&
+                                    !isFullWidthHeader &&
+                                    effectiveGlassProgress > 0.01f
+                                val contentParallaxY = if (depthActive) {
+                                    1.5.dp.toPx() * effectiveGlassProgress
+                                } else {
+                                    0f
+                                }
+
+                                fun DrawScope.drawRecordedLayers() {
+                                    if (bgLayer != null && state != null) {
+                                        val bgOrigin = state.backgroundOriginInRoot
+                                        val bgDx = bgOrigin.x - surfaceRootOffset.x
+                                        val bgDy = bgOrigin.y - surfaceRootOffset.y
+                                        translate(left = bgDx, top = bgDy) {
+                                            drawLayer(bgLayer)
+                                        }
+                                    }
+                                    if (candidateLayer != null && isLayerValid) {
+                                        val contentOrigin = state?.backdropRootOffset ?: Offset.Zero
+                                        val dx = contentOrigin.x - surfaceRootOffset.x
+                                        val dy = contentOrigin.y - surfaceRootOffset.y + contentParallaxY
+                                        translate(left = dx, top = dy) {
+                                            drawLayer(candidateLayer)
+                                        }
+                                    }
+                                }
+
+                                if (isFullWidthHeader) {
+                                    clipRect(
                                         left = 0f,
                                         top = 0f,
                                         right = size.width,
                                         bottom = size.height
-                                    )
-                                    val depthActive = isLiveGlassActive &&
-                                        glassConfig.depthEffect &&
-                                        !isFullWidthHeader &&
-                                        effectiveGlassProgress > 0.01f
-                                    val depthFactor = if (depthActive) effectiveGlassProgress else 0f
-                                    val pivotCenter = Offset(size.width * 0.5f, size.height * 0.5f)
-
-                                    if (bgLayer != null) {
-                                        val bgOrigin = backdropState.backgroundOriginInRoot
-                                        val bgParallaxY = if (depthActive) 1.5.dp.toPx() * depthFactor else 0f
-                                        val bgDx = bgOrigin.x - surfaceRootOffset.x
-                                        val bgDy = bgOrigin.y - surfaceRootOffset.y + bgParallaxY
-                                        if (depthActive) {
-                                            val bgScale = 1f + 0.015f * depthFactor
-                                            scale(
-                                                scaleX = bgScale,
-                                                scaleY = bgScale,
-                                                pivot = pivotCenter
-                                            ) {
-                                                translate(left = bgDx, top = bgDy) {
-                                                    drawLayer(bgLayer)
-                                                }
-                                            }
-                                        } else {
-                                            translate(left = bgDx, top = bgDy) {
-                                                drawLayer(bgLayer)
-                                            }
-                                        }
+                                    ) {
+                                        drawRecordedLayers()
                                     }
-                                    if (candidateLayer != null && isLayerValid) {
-                                        val contentOrigin = backdropState?.backdropRootOffset ?: Offset.Zero
-                                        val contentParallaxY = if (depthActive) 3.5.dp.toPx() * depthFactor else 0f
-                                        val dx = contentOrigin.x - surfaceRootOffset.x
-                                        val dy = contentOrigin.y - surfaceRootOffset.y + contentParallaxY
-                                        if (depthActive) {
-                                            val contentScale = 1f + 0.04f * depthFactor
-                                            scale(
-                                                scaleX = contentScale,
-                                                scaleY = contentScale,
-                                                pivot = pivotCenter
-                                            ) {
-                                                translate(left = dx, top = dy) {
-                                                    drawLayer(candidateLayer)
-                                                }
-                                            }
-                                        } else {
-                                            translate(left = dx, top = dy) {
-                                                drawLayer(candidateLayer)
-                                            }
-                                        }
-                                    }
-                                    canvas.restore()
+                                } else {
+                                    drawRecordedLayers()
                                 }
 
                                 // 4. Fill 0f, 0f to size.width, size.height completely with activeBaseBackgroundColor

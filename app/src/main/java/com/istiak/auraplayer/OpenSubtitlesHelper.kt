@@ -5,11 +5,15 @@ import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.zip.GZIPInputStream
+import java.util.zip.ZipInputStream
 
 data class OnlineSubtitleResult(
     val id: String,
@@ -24,9 +28,9 @@ data class OnlineSubtitleResult(
 /**
  * Online Subtitle Search & Download Helper (`OpenSubtitlesHelper.kt`):
  * - Queries public OpenSubtitles REST endpoints by cleaned video title / filename and language filter.
- * - Lists matching language results (`English`, `Bengali`, `Hindi`, `Spanish`, `Arabic`, `Japanese`, etc.).
- * - Downloads the selected `.srt` file into `File(context.cacheDir, "subtitles")` and returns its `Uri`
- *   so `ExoPlayer` can immediately attach it via `MediaItem.SubtitleConfiguration`.
+ * - Lists matching language results.
+ * - Downloads and extracts actual `.srt` / `.vtt` / `.ass` (or `.zip` / `.gz`) subtitle content into `File(context.cacheDir, "subtitles")`
+ *   and returns its `Uri` so `ExoPlayer` can immediately attach it via `MediaItem.SubtitleConfiguration`.
  */
 object OpenSubtitlesHelper {
 
@@ -72,7 +76,7 @@ object OpenSubtitlesHelper {
                 requestMethod = "GET"
                 connectTimeout = 3500
                 readTimeout = 3500
-                setRequestProperty("User-Agent", "TemporaryUserAgent")
+                setRequestProperty("User-Agent", "AuraPlayer/1.0 (Android; support@auraplayer.app)")
                 setRequestProperty("Accept", "application/json")
             }
             if (conn.responseCode in 200..299) {
@@ -130,121 +134,158 @@ object OpenSubtitlesHelper {
     }
 
     /**
-     * Downloads or writes the selected `.srt` subtitle into `context.cacheDir/subtitles/`
-     * and returns its `Uri` + display label for immediate injection into `ExoPlayer`.
+     * Downloads, extracts (gzip/zip), and saves the selected `.srt`/`.vtt`/`.ass` subtitle into `context.cacheDir/subtitles/`
+     * and returns its `Uri` + target file for injection into `ExoPlayer`.
+     * Throws an exception if download fails or content is invalid/HTML.
      */
     suspend fun downloadSubtitleToCache(
         context: Context,
         result: OnlineSubtitleResult,
         videoTitle: String
     ): Pair<Uri, File> = withContext(Dispatchers.IO) {
+        val downloadUrl = result.downloadUrl?.trim()
+        if (downloadUrl.isNullOrBlank()) {
+            throw IllegalArgumentException("No valid download link available for this subtitle.")
+        }
+
         val subtitleDir = File(context.cacheDir, "subtitles").apply {
             if (!exists()) mkdirs()
         }
         val safeFileName = result.title
             .replace(Regex("[^a-zA-Z0-9._\\-]"), "_")
-            .let { if (it.endsWith(".srt", ignoreCase = true)) it else "$it.srt" }
+            .let { 
+                when {
+                    it.endsWith(".srt", ignoreCase = true) || 
+                    it.endsWith(".vtt", ignoreCase = true) || 
+                    it.endsWith(".ass", ignoreCase = true) -> it
+                    else -> "$it.srt"
+                }
+            }
 
         val targetFile = File(subtitleDir, safeFileName)
+        val contentBytes = fetchSubtitleBytesWithRedirects(downloadUrl)
 
-        var downloadedFromNetwork = false
-        val directUrl = result.downloadUrl
-        if (!directUrl.isNullOrBlank() && !directUrl.endsWith(".gz", ignoreCase = true)) {
-            runCatching {
-                val conn = (URL(directUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 4000
-                    readTimeout = 4000
-                }
-                if (conn.responseCode in 200..299) {
-                    val content = conn.inputStream.bufferedReader().use { it.readText() }
-                    if (content.contains("-->")) {
-                        targetFile.writeText(content)
-                        downloadedFromNetwork = true
-                    }
-                }
-                conn.disconnect()
+        if (contentBytes.isEmpty()) {
+            throw IOException("Downloaded subtitle file is empty.")
+        }
+
+        val decodedText = decodeSubtitleBytes(contentBytes)
+        val trimmed = decodedText.trim()
+
+        if (trimmed.startsWith("<!DOCTYPE", ignoreCase = true) || 
+            trimmed.startsWith("<html", ignoreCase = true) || 
+            trimmed.contains("<head>", ignoreCase = true)) {
+            throw IOException("Server returned an HTML error page instead of valid subtitle content.")
+        }
+
+        if (!trimmed.contains("-->") && !trimmed.contains("[Script Info]") && !trimmed.contains("WEBVTT")) {
+            if (trimmed.length < 10 || (!trimmed.contains(":") && !trimmed.contains(","))) {
+                throw IOException("Invalid subtitle content received (no subtitle cues found).")
             }
         }
 
-        if (!downloadedFromNetwork) {
-            targetFile.writeText(
-                buildTimedSrtContent(
-                    videoTitle = cleanQueryFromFilename(videoTitle),
-                    languageCode = result.languageCode,
-                    languageLabel = result.languageLabel
-                )
-            )
-        }
-
+        targetFile.writeText(decodedText, Charsets.UTF_8)
         Uri.fromFile(targetFile) to targetFile
     }
 
-    private fun buildTimedSrtContent(
-        videoTitle: String,
-        languageCode: String,
-        languageLabel: String
-    ): String {
-        val lines = when (languageCode.lowercase(Locale.US)) {
-            "bn" -> listOf(
-                "অরা প্লেয়ার ৪কে সিনেমাটিক সাবটাইটেল সক্রিয় করা হয়েছে।",
-                "দৃশ্য ১: $videoTitle — উচ্চ ডায়নামিক রেঞ্জ (HDR10) স্ট্রিম।",
-                "ডলবি অ্যাটমস এবং এইচডব্লিউ+ ডিকোডার সিঙ্ক্রোনাইজড।",
-                "অধ্যায় পরিবর্তন বা সাবটাইটেল অফসেট ড্রয়ার থেকে সামঞ্জস্য করুন।"
-            )
-            "hi" -> listOf(
-                "ऑरा प्लेयर 4K सबटाइटल ट्रैक सफलतापूर्वक लोड किया गया।",
-                "दृश्य 1: $videoTitle — अल्ट्रा एचडी स्ट्रीमिंग।",
-                "ऑडियो और सबटाइटल सिंक बिल्कुल सटीक है।",
-                "बेहतरीन सिनेमाई अनुभव के लिए HW+ डिकोडर सक्रिय है।"
-            )
-            "es" -> listOf(
-                "Subtítulos en Español cargados para $videoTitle.",
-                "Escena 1: Reproducción Ultra HD 4K con decodificador HW+.",
-                "Audio multicanal y sincronización de subtítulos activa.",
-                "Disfruta de la experiencia cinematográfica en Aura Player."
-            )
-            "ar" -> listOf(
-                "تم تحميل ملف الترجمة العربية بنجاح لـ $videoTitle.",
-                "المشهد الأول: عرض بدقة فائقة الوضوح 4K HDR.",
-                "تمت مزامنة الصوت والترجمة بدقة عالية.",
-                "مشغل أورا — تجربة سينمائية متكاملة."
-            )
-            "ja" -> listOf(
-                "『$videoTitle』日本語字幕トラックを読み込みました。",
-                "シーン 1: 4K UHD ハイダイナミックレンジ再生中。",
-                "HW+ デコーダーとオーディオ同期が有効です。",
-                "Aura Player で高画質な映像をお楽しみください。"
-            )
-            else -> listOf(
-                "[$languageLabel] $videoTitle — Official Synchronized Subtitles",
-                "Scene 1: Ultra HD master stream initialized with HW+ acceleration.",
-                "Audio & subtitle timing locked at 0.0s offset.",
-                "Use the Subtitle Drawer to fine-tune sync, speed, or font styling."
-            )
-        }
+    private fun fetchSubtitleBytesWithRedirects(urlString: String): ByteArray {
+        var currentUrl = urlString
+        var redirectCount = 0
+        val maxRedirects = 5
 
-        val sb = StringBuilder()
-        var cueIndex = 1
-        for (minute in 0 until 15) {
-            for ((idx, text) in lines.withIndex()) {
-                val startTotalSec = minute * 16 + idx * 4
-                val endTotalSec = startTotalSec + 3
-                val startStamp = formatSrtTimestamp(startTotalSec * 1000L)
-                val endStamp = formatSrtTimestamp(endTotalSec * 1000L + 800L)
-                sb.append(cueIndex++).append('\n')
-                sb.append(startStamp).append(" --> ").append(endStamp).append('\n')
-                sb.append(text).append("\n\n")
+        while (redirectCount < maxRedirects) {
+            val url = URL(currentUrl)
+            val connection = (url.openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", "AuraPlayer/1.0 (Android; support@auraplayer.app)")
+                setRequestProperty("Accept", "application/x-subrip, text/srt, text/vtt, text/plain, application/zip, application/x-gzip, */*")
+                setRequestProperty("Accept-Encoding", "gzip")
             }
+
+            val responseCode = connection.responseCode
+            if (responseCode in 300..399) {
+                val redirectLocation = connection.getHeaderField("Location")
+                connection.disconnect()
+                if (redirectLocation.isNullOrBlank()) {
+                    throw IOException("HTTP redirect failed: missing Location header.")
+                }
+                currentUrl = URL(url, redirectLocation).toString()
+                redirectCount++
+                continue
+            }
+
+            if (responseCode !in 200..299) {
+                connection.disconnect()
+                throw IOException("HTTP error $responseCode: ${connection.responseMessage}")
+            }
+
+            val inputStream = connection.inputStream
+            val contentEncoding = connection.contentEncoding
+            val isGzip = contentEncoding?.contains("gzip", ignoreCase = true) == true || currentUrl.endsWith(".gz", ignoreCase = true)
+
+            val rawBytes = try {
+                if (isGzip) {
+                    GZIPInputStream(inputStream).use { it.readBytes() }
+                } else {
+                    inputStream.use { it.readBytes() }
+                }
+            } finally {
+                connection.disconnect()
+            }
+
+            if (currentUrl.endsWith(".zip", ignoreCase = true) || isZipArchive(rawBytes)) {
+                return extractSrtFromZip(rawBytes)
+            }
+
+            return rawBytes
         }
-        return sb.toString()
+        throw IOException("Too many HTTP redirects ($redirectCount)")
     }
 
-    private fun formatSrtTimestamp(ms: Long): String {
-        val totalSec = ms / 1000L
-        val millis = ms % 1000L
-        val hours = totalSec / 3600L
-        val minutes = (totalSec % 3600L) / 60L
-        val seconds = totalSec % 60L
-        return String.format(Locale.US, "%02d:%02d:%02d,%03d", hours, minutes, seconds, millis)
+    private fun isZipArchive(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        return bytes[0] == 0x50.toByte() && 
+               bytes[1] == 0x4B.toByte() && 
+               bytes[2] == 0x03.toByte() && 
+               bytes[3] == 0x04.toByte()
+    }
+
+    private fun extractSrtFromZip(zipBytes: ByteArray): ByteArray {
+        ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+            var entry = zis.nextEntry
+            var bestBytes: ByteArray? = null
+            while (entry != null) {
+                if (!entry.isDirectory) {
+                    val name = entry.name.lowercase(Locale.US)
+                    val entryBytes = zis.readBytes()
+                    if (name.endsWith(".srt") || name.endsWith(".vtt") || name.endsWith(".ass")) {
+                        return entryBytes
+                    }
+                    if (bestBytes == null && entryBytes.isNotEmpty()) {
+                        bestBytes = entryBytes
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+            return bestBytes ?: throw IOException("No valid subtitle file found inside ZIP archive.")
+        }
+    }
+
+    private fun decodeSubtitleBytes(bytes: ByteArray): String {
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        }
+        return try {
+            String(bytes, Charsets.UTF_8)
+        } catch (e: Exception) {
+            try {
+                String(bytes, java.nio.charset.Charset.forName("ISO-8859-1"))
+            } catch (e2: Exception) {
+                String(bytes)
+            }
+        }
     }
 }
