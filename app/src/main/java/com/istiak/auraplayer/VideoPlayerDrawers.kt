@@ -1,5 +1,6 @@
 package com.istiak.auraplayer
 
+import android.content.Context
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -38,7 +40,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -52,9 +57,15 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
@@ -62,6 +73,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,6 +97,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -979,7 +992,8 @@ fun MoreOptionsDrawerContent(
     onRenameVideo: () -> Unit,
     onDeleteVideo: () -> Unit,
     onOpenSettings: () -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onOpenDisplayInPlayback: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -1051,6 +1065,340 @@ fun MoreOptionsDrawerContent(
                     modifier = Modifier.weight(1f)
                 )
             }
+
+            Spacer(modifier = Modifier.height(4.dp))
+            HorizontalDivider(thickness = 0.6.dp, color = MxDrawerDividerColor)
+            Spacer(modifier = Modifier.height(2.dp))
+
+            // Display Section
+            Text(
+                text = "Display",
+                color = MxSkyBlueActive,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.White.copy(alpha = 0.08f))
+                    .border(
+                        width = 1.dp,
+                        color = Color.White.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    .clickable(onClick = onOpenDisplayInPlayback)
+                    .padding(horizontal = 14.dp, vertical = 11.dp)
+                    .testTag("show_status_bar_during_playback_row")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AccessTime,
+                        contentDescription = "Show status bar during playback",
+                        tint = PlayerSeekPeriwinkle,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Show status bar during playback",
+                            color = Color.White,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Remaining time, clock, battery, etc.",
+                            color = Color.White.copy(alpha = 0.68f),
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.65f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Native Theme-Adaptive "Display in playback" Modal Dialog (matching "Remember display brightness"):
+ * - Surface: `MaterialTheme.colorScheme.surfaceContainerHigh` with `RoundedCornerShape(28.dp)` and `24.dp` dialog padding.
+ * - 3 highlighted option cards (`RoundedCornerShape(16.dp)`): "Remaining Time", "Clock", "Battery"
+ *   with soft primary tint (`primary.copy(alpha = 0.08f)`) and `1.dp` border (`primary.copy(alpha = 0.45f)`) when checked,
+ *   crisp `onSurface` title + concise subtitle.
+ * - Capsule pill (`CircleShape`) Position selector ("Top" and "Bottom").
+ * - Title-case bottom-right action buttons ("Cancel" and "OK").
+ */
+@Composable
+fun DisplayInPlaybackDialog(
+    initialShowRemainingTime: Boolean,
+    initialShowClock: Boolean,
+    initialShowBattery: Boolean,
+    initialPosition: String,
+    onConfirm: (
+        showRemainingTime: Boolean,
+        showClock: Boolean,
+        showBattery: Boolean,
+        position: String
+    ) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var draftRemainingTime by remember(initialShowRemainingTime) {
+        mutableStateOf(initialShowRemainingTime)
+    }
+    var draftClock by remember(initialShowClock) {
+        mutableStateOf(initialShowClock)
+    }
+    var draftBattery by remember(initialShowBattery) {
+        mutableStateOf(initialShowBattery)
+    }
+    var draftPosition by remember(initialPosition) {
+        mutableStateOf(if (initialPosition == "Bottom") "Bottom" else "Top")
+    }
+
+    val primary = MaterialTheme.colorScheme.primary
+    val onPrimary = MaterialTheme.colorScheme.onPrimary
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
+    val containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    val hairlineBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+    val inactivePillBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+    val inactivePillBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+    val dialogShape = RoundedCornerShape(28.dp)
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 380.dp)
+                .fillMaxWidth()
+                .shadow(16.dp, dialogShape)
+                .clip(dialogShape)
+                .background(containerColor)
+                .border(1.dp, hairlineBorderColor, dialogShape)
+                .padding(24.dp)
+                .testTag("display_in_playback_dialog")
+        ) {
+            Text(
+                text = "Display in playback",
+                color = onSurface,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(bottom = 14.dp)
+            )
+
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                // 1. Remaining Time Option Card
+                DisplayInPlaybackCheckboxRow(
+                    label = "Remaining Time",
+                    subtitle = "Show countdown of remaining video duration",
+                    checked = draftRemainingTime,
+                    onCheckedChange = { draftRemainingTime = it },
+                    testTag = "display_in_playback_checkbox_remaining_time"
+                )
+
+                // 2. Clock Option Card
+                DisplayInPlaybackCheckboxRow(
+                    label = "Clock",
+                    subtitle = "Show current local device time",
+                    checked = draftClock,
+                    onCheckedChange = { draftClock = it },
+                    testTag = "display_in_playback_checkbox_clock"
+                )
+
+                // 3. Battery Option Card
+                DisplayInPlaybackCheckboxRow(
+                    label = "Battery",
+                    subtitle = "Show live battery percentage & charging status",
+                    checked = draftBattery,
+                    onCheckedChange = { draftBattery = it },
+                    testTag = "display_in_playback_checkbox_battery"
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Capsule Pill Position Selector ("Top" / "Bottom")
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp)
+                    .testTag("display_in_playback_position_selector")
+            ) {
+                Text(
+                    text = "Position",
+                    color = onSurface,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(end = 12.dp)
+                )
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    listOf("Top", "Bottom").forEach { option ->
+                        val isSelected = draftPosition == option
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (isSelected) primary else inactivePillBg)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isSelected) primary.copy(alpha = 0.75f) else inactivePillBorder,
+                                    shape = CircleShape
+                                )
+                                .clickable { draftPosition = option }
+                                .padding(horizontal = 16.dp, vertical = 7.dp)
+                                .testTag("display_in_playback_position_${option.lowercase(Locale.ROOT)}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = option,
+                                color = if (isSelected) onPrimary else onSurface.copy(alpha = 0.86f),
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Title-case native action buttons ("Cancel" and "OK")
+            Row(
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("display_in_playback_cancel_button")
+                ) {
+                    Text(
+                        text = "Cancel",
+                        color = primary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                TextButton(
+                    onClick = {
+                        onConfirm(
+                            draftRemainingTime,
+                            draftClock,
+                            draftBattery,
+                            draftPosition
+                        )
+                    },
+                    modifier = Modifier.testTag("display_in_playback_ok_button")
+                ) {
+                    Text(
+                        text = "OK",
+                        color = primary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DisplayInPlaybackCheckboxRow(
+    label: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val onPrimary = MaterialTheme.colorScheme.onPrimary
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
+    val rowShape = RoundedCornerShape(16.dp)
+    val selectedRowFill = primary.copy(alpha = 0.08f)
+    val selectedRowBorder = primary.copy(alpha = 0.45f)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 54.dp)
+            .clip(rowShape)
+            .background(if (checked) selectedRowFill else Color.Transparent)
+            .then(
+                if (checked) {
+                    Modifier.border(1.dp, selectedRowBorder, rowShape)
+                } else {
+                    Modifier
+                }
+            )
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .testTag(testTag)
+    ) {
+        CompositionLocalProvider(
+            LocalMinimumInteractiveComponentSize provides Dp.Unspecified
+        ) {
+            Checkbox(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                colors = CheckboxDefaults.colors(
+                    checkedColor = primary,
+                    uncheckedColor = onSurfaceVariant,
+                    checkmarkColor = onPrimary
+                )
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                color = onSurface,
+                fontSize = 15.sp,
+                fontWeight = if (checked) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                color = onSurfaceVariant,
+                fontSize = 12.sp,
+                lineHeight = 16.sp
+            )
         }
     }
 }

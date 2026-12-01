@@ -9,6 +9,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -20,6 +21,7 @@ import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
@@ -28,6 +30,7 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
+import android.text.format.DateFormat
 import android.util.Rational
 import android.util.TypedValue
 import android.view.KeyEvent
@@ -69,6 +72,7 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -112,6 +116,9 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.BatteryAlert
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.BatteryFull
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -184,6 +191,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -264,6 +272,7 @@ import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
+import java.util.Date
 import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.math.PI
@@ -506,6 +515,10 @@ fun VideoPlayerScreen(
             }
     }
 
+    val playerHudPrefs = remember(context) {
+        context.applicationContext.getSharedPreferences("aura_player_hud_prefs", Context.MODE_PRIVATE)
+    }
+
     var isPlaying by remember { mutableStateOf(true) }
     var currentPositionMs by remember { mutableLongStateOf(0L) }
     var pendingSeekPositionMs by remember(currentVideo.id) { mutableStateOf<Long?>(null) }
@@ -514,8 +527,26 @@ fun VideoPlayerScreen(
     var scrubPositionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(currentVideo.durationMs.coerceAtLeast(1000L)) }
     var activePlayerView by remember { mutableStateOf<PlayerView?>(null) }
-    var playbackSpeed by remember { mutableFloatStateOf(settings.defaultPlaybackSpeed) }
-    var scaleMode by remember { mutableStateOf(PlayerScaleMode.FIT) }
+    var playbackSpeed by remember {
+        val rememberSpeed = playerHudPrefs.getBoolean("rememberPlaybackSpeed", false)
+        val initialSpeed = if (rememberSpeed) {
+            playerHudPrefs.getFloat("savedGlobalPlaybackSpeed", settings.defaultPlaybackSpeed)
+                .coerceIn(0.25f, 4.0f)
+        } else {
+            settings.defaultPlaybackSpeed.coerceIn(0.25f, 4.0f)
+        }
+        mutableFloatStateOf(initialSpeed)
+    }
+    var scaleMode by remember {
+        val rememberRatio = playerHudPrefs.getBoolean("rememberAspectRatio", false)
+        val initialMode = if (rememberRatio) {
+            val savedName = playerHudPrefs.getString("savedGlobalAspectRatio", null)
+            PlayerScaleMode.entries.firstOrNull { it.name == savedName } ?: PlayerScaleMode.FIT
+        } else {
+            PlayerScaleMode.FIT
+        }
+        mutableStateOf(initialMode)
+    }
     var zoomScale by remember { mutableFloatStateOf(1.0f) }
 
     var isControlsVisible by remember { mutableStateOf(true) }
@@ -557,6 +588,7 @@ fun VideoPlayerScreen(
     var showRenameDialog by remember { mutableStateOf(false) }
     var showOnlineSubtitleDialog by remember { mutableStateOf(false) }
     var showLeaveConfirmDialog by remember { mutableStateOf(false) }
+    var showDisplayInPlaybackDialog by remember { mutableStateOf(false) }
     var isExtraRibbonExpanded by remember { mutableStateOf(false) }
 
     // Playback tools
@@ -664,6 +696,101 @@ fun VideoPlayerScreen(
     var isVolumeDragActive by remember { mutableStateOf(false) }
     var hardwareVolumeHudTick by remember { mutableIntStateOf(0) }
     var rightEdgeBrightnessVisible by remember { mutableStateOf(false) }
+    var isBrightnessDragActive by remember { mutableStateOf(false) }
+    var brightnessHudTick by remember { mutableIntStateOf(0) }
+    var showRemainingTime by remember { mutableStateOf(false) }
+
+    var showPlaybackRemainingTime by remember(playerHudPrefs) {
+        mutableStateOf(playerHudPrefs.getBoolean("showPlaybackRemainingTime", true))
+    }
+    var showPlaybackClock by remember(playerHudPrefs) {
+        mutableStateOf(playerHudPrefs.getBoolean("showPlaybackClock", true))
+    }
+    var showPlaybackBattery by remember(playerHudPrefs) {
+        mutableStateOf(playerHudPrefs.getBoolean("showPlaybackBattery", true))
+    }
+    var playbackStatusPosition by remember(playerHudPrefs) {
+        mutableStateOf(playerHudPrefs.getString("playbackStatusPosition", "Top") ?: "Top")
+    }
+    var currentClockText by remember(context) {
+        mutableStateOf(DateFormat.getTimeFormat(context).format(Date()))
+    }
+    var currentBatteryPercent by remember { mutableIntStateOf(100) }
+    var isBatteryCharging by remember { mutableStateOf(false) }
+
+    DisposableEffect(context, playerHudPrefs) {
+        val appCtx = context.applicationContext
+        fun refreshClockText() {
+            currentClockText = DateFormat.getTimeFormat(appCtx).format(Date())
+        }
+        fun refreshDisplayPrefs() {
+            showPlaybackRemainingTime = playerHudPrefs.getBoolean("showPlaybackRemainingTime", true)
+            showPlaybackClock = playerHudPrefs.getBoolean("showPlaybackClock", true)
+            showPlaybackBattery = playerHudPrefs.getBoolean("showPlaybackBattery", true)
+            playbackStatusPosition = playerHudPrefs.getString("playbackStatusPosition", "Top") ?: "Top"
+        }
+        fun parseBatteryIntent(intent: Intent?) {
+            if (intent == null) return
+            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            if (level >= 0 && scale > 0) {
+                currentBatteryPercent = ((level * 100f) / scale.toFloat()).roundToInt().coerceIn(0, 100)
+            }
+            val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+            isBatteryCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL ||
+                plugged != 0
+        }
+
+        refreshClockText()
+        refreshDisplayPrefs()
+
+        val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            refreshDisplayPrefs()
+        }
+        playerHudPrefs.registerOnSharedPreferenceChangeListener(prefsListener)
+
+        val timeReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                refreshClockText()
+            }
+        }
+        val batteryReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                parseBatteryIntent(intent)
+            }
+        }
+
+        val timeFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_TICK)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        val batteryFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appCtx.registerReceiver(timeReceiver, timeFilter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                appCtx.registerReceiver(timeReceiver, timeFilter)
+            }
+        }
+        val stickyBattery = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appCtx.registerReceiver(batteryReceiver, batteryFilter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                appCtx.registerReceiver(batteryReceiver, batteryFilter)
+            }
+        }.getOrNull()
+        parseBatteryIntent(stickyBattery)
+
+        onDispose {
+            runCatching { playerHudPrefs.unregisterOnSharedPreferenceChangeListener(prefsListener) }
+            runCatching { appCtx.unregisterReceiver(timeReceiver) }
+            runCatching { appCtx.unregisterReceiver(batteryReceiver) }
+        }
+    }
 
     fun showCenterToast(message: String) {
         val toast = CenterBannerState.Toast(message)
@@ -944,11 +1071,20 @@ fun VideoPlayerScreen(
         }
     }
 
-    LaunchedEffect(hardwareVolumeHudTick, isVolumeDragActive) {
+    LaunchedEffect(hardwareVolumeHudTick, isVolumeDragActive, leftEdgeVolumeVisible) {
         if (hardwareVolumeHudTick > 0 && !isVolumeDragActive && leftEdgeVolumeVisible) {
             delay(1500L)
             if (!isVolumeDragActive) {
                 leftEdgeVolumeVisible = false
+            }
+        }
+    }
+
+    LaunchedEffect(brightnessHudTick, isBrightnessDragActive, rightEdgeBrightnessVisible) {
+        if (brightnessHudTick > 0 && !isBrightnessDragActive && rightEdgeBrightnessVisible) {
+            delay(1500L)
+            if (!isBrightnessDragActive) {
+                rightEdgeBrightnessVisible = false
             }
         }
     }
@@ -1043,8 +1179,25 @@ fun VideoPlayerScreen(
         val savedMem = playbackMemoryRepository.getMemory(currentVideo.id, currentVideo.uri.toString())
         rememberedMemory = savedMem
 
+        val rememberRatio = playerHudPrefs.getBoolean("rememberAspectRatio", false)
+        scaleMode = if (rememberRatio) {
+            val savedName = playerHudPrefs.getString("savedGlobalAspectRatio", null)
+            PlayerScaleMode.entries.firstOrNull { it.name == savedName }
+                ?: savedMem?.scaleMode
+                ?: scaleMode
+        } else {
+            PlayerScaleMode.FIT
+        }
+
+        val rememberSpeed = playerHudPrefs.getBoolean("rememberPlaybackSpeed", false)
+        playbackSpeed = if (rememberSpeed) {
+            playerHudPrefs.getFloat("savedGlobalPlaybackSpeed", playbackSpeed)
+                .coerceIn(0.25f, 4.0f)
+        } else {
+            settings.defaultPlaybackSpeed.coerceIn(0.25f, 4.0f)
+        }
+
         if (savedMem != null) {
-            scaleMode = savedMem.scaleMode
             subtitleSyncOffsetMs = savedMem.subtitleSyncOffsetMs
             areSubtitlesEnabled = savedMem.areSubtitlesEnabled
             selectedAudioGroupIdx = savedMem.selectedAudioGroupIndex
@@ -1092,6 +1245,7 @@ fun VideoPlayerScreen(
             .setSubtitleConfigurations(subs)
             .build()
         exoPlayer.setMediaItem(mediaItem)
+        exoPlayer.setPlaybackSpeed(playbackSpeed)
         exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
         exoPlayer.repeatMode = if (loopSingleActive) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         exoPlayer.volume = if (isMuted) 0f else 1f
@@ -1337,6 +1491,7 @@ fun VideoPlayerScreen(
                     leftEdgeVolumeVisible = false
                     isVolumeDragActive = false
                     rightEdgeBrightnessVisible = false
+                    isBrightnessDragActive = false
                     centerBanner = null
                 } else if (wasInPip) {
                     val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
@@ -1949,6 +2104,7 @@ fun VideoPlayerScreen(
         showInfoDialog,
         showRenameDialog,
         showOnlineSubtitleDialog,
+        showDisplayInPlaybackDialog,
         pendingResumePromptMs
     ) {
         if (
@@ -1963,6 +2119,7 @@ fun VideoPlayerScreen(
             !showInfoDialog &&
             !showRenameDialog &&
             !showOnlineSubtitleDialog &&
+            !showDisplayInPlaybackDialog &&
             pendingResumePromptMs == null
         ) {
             delay(3500L)
@@ -2283,6 +2440,7 @@ fun VideoPlayerScreen(
                             centerBanner = null
                         }
                         if (gestureType == ActiveGestureType.BRIGHTNESS) {
+                            isBrightnessDragActive = false
                             rightEdgeBrightnessVisible = false
                             lastInteractionTick++
                             if (latestSettings.brightnessMemoryMode != BrightnessMemoryMode.OFF) {
@@ -2398,13 +2556,58 @@ fun VideoPlayerScreen(
             .only(WindowInsetsSides.Horizontal)
             .asPaddingValues()
 
-        // OPPOSITE-SIDE VERTICAL VOLUME SLIDER (Pinned to LEFT edge during Right-Side Swipe, supports up to 200% Boost)
+        // XPlayer-Style Translucent Full-Screen Status Overlay (Remaining Time, Clock, Battery)
+        // Visible ONLY when !areControlsVisible and at least one of the 3 items is enabled.
+        val areControlsVisible = isControlsVisible
+        val isAnyPlaybackStatusEnabled = showPlaybackRemainingTime || showPlaybackClock || showPlaybackBattery
+        val statusOverlayAlignment = if (playbackStatusPosition == "Bottom") {
+            Alignment.BottomCenter
+        } else {
+            Alignment.TopCenter
+        }
+        val effectivePosForStatusMs = if (isScrubbing) {
+            scrubPositionMs
+        } else {
+            pendingSeekPositionMs ?: currentPositionMs
+        }
+        val liveRemainingTimeText = "-${formatDuration((durationMs - effectivePosForStatusMs).coerceAtLeast(0L))}"
+
+        AnimatedVisibility(
+            visible = !isInPipMode && !areControlsVisible && isAnyPlaybackStatusEnabled,
+            enter = fadeIn(tween(durationMillis = 200, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(durationMillis = 160, easing = FastOutSlowInEasing)),
+            modifier = Modifier
+                .align(statusOverlayAlignment)
+                .fillMaxWidth()
+                .zIndex(1.8f)
+                .windowInsetsPadding(
+                    WindowInsets.displayCutout.only(
+                        WindowInsetsSides.Horizontal +
+                            if (playbackStatusPosition == "Bottom") WindowInsetsSides.Bottom else WindowInsetsSides.Top
+                    )
+                )
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+        ) {
+            PlaybackFullscreenStatusOverlay(
+                showRemainingTime = showPlaybackRemainingTime,
+                remainingTimeText = liveRemainingTimeText,
+                showClock = showPlaybackClock,
+                clockText = currentClockText,
+                showBattery = showPlaybackBattery,
+                batteryPercent = currentBatteryPercent,
+                isCharging = isBatteryCharging,
+                modifier = Modifier.testTag("playback_fullscreen_status_overlay")
+            )
+        }
+
+        // OPPOSITE-SIDE VERTICAL VOLUME SLIDER (Pinned to LEFT edge, directly interactive 0%–200% Boost)
         AnimatedVisibility(
             visible = !isInPipMode && leftEdgeVolumeVisible,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.CenterStart)
+                .zIndex(8f)
                 .padding(horizontalSafeInsets)
                 .padding(start = 16.dp)
         ) {
@@ -2415,17 +2618,30 @@ fun VideoPlayerScreen(
                 fraction = (volumeFraction / 2.0f).coerceIn(0f, 1f),
                 labelText = "$volPercent%",
                 isBoostActive = isBoostActive,
+                onFractionChanged = { newNormFraction ->
+                    applyVolumeAndSoftwareBoost((newNormFraction.coerceIn(0f, 1f)) * 2.0f)
+                    leftEdgeVolumeVisible = true
+                    hardwareVolumeHudTick++
+                    lastInteractionTick++
+                },
+                onInteractionActiveChanged = { active ->
+                    isVolumeDragActive = active
+                    leftEdgeVolumeVisible = true
+                    hardwareVolumeHudTick++
+                    lastInteractionTick++
+                },
                 modifier = Modifier.testTag("left_edge_volume_slider")
             )
         }
 
-        // OPPOSITE-SIDE VERTICAL BRIGHTNESS SLIDER (Pinned to RIGHT edge during Left-Side Swipe)
+        // OPPOSITE-SIDE VERTICAL BRIGHTNESS SLIDER (Pinned to RIGHT edge, directly interactive 0%–100%)
         AnimatedVisibility(
             visible = !isInPipMode && rightEdgeBrightnessVisible,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.CenterEnd)
+                .zIndex(8f)
                 .padding(horizontalSafeInsets)
                 .padding(end = 16.dp)
         ) {
@@ -2434,6 +2650,30 @@ fun VideoPlayerScreen(
                 fraction = brightnessFraction,
                 labelText = "${(brightnessFraction * 100f).roundToInt()}%",
                 isBoostActive = false,
+                onFractionChanged = { newNormFraction ->
+                    val clampedBrightness = newNormFraction.coerceIn(0.01f, 1.0f)
+                    brightnessFraction = clampedBrightness
+                    activity?.window?.let { win ->
+                        val lp = win.attributes
+                        lp.screenBrightness = clampedBrightness
+                        win.attributes = lp
+                    }
+                    rightEdgeBrightnessVisible = true
+                    brightnessHudTick++
+                    lastInteractionTick++
+                },
+                onInteractionActiveChanged = { active ->
+                    isBrightnessDragActive = active
+                    rightEdgeBrightnessVisible = true
+                    brightnessHudTick++
+                    lastInteractionTick++
+                    if (!active && latestSettings.brightnessMemoryMode != BrightnessMemoryMode.OFF) {
+                        latestOnSaveBrightnessPreference(
+                            latestCurrentVideo.uri.toString(),
+                            brightnessFraction
+                        )
+                    }
+                },
                 modifier = Modifier.testTag("right_edge_brightness_slider")
             )
         }
@@ -3208,7 +3448,7 @@ fun VideoPlayerScreen(
                         .onSizeChanged { bottomHudHeightPx = it.height }
                         .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp)
                 ) {
-                    // Seek Row: Left Timestamp + Sky-Blue (#58A6FF) Slider with Thumb-Anchored Tooltip + Right Total Duration
+                    // Seek Row: Left Timestamp + Sky-Blue (#58A6FF) Slider with Thumb-Anchored Tooltip + Right Total Duration / Remaining Time Toggle
                     SeekBarWithFloatingTooltip(
                         positionProvider = {
                             if (isScrubbing) scrubPositionMs else (pendingSeekPositionMs ?: currentPositionMs)
@@ -3237,6 +3477,11 @@ fun VideoPlayerScreen(
                         },
                         seekBarTestTag = "player_seek_slider",
                         showTimestamps = true,
+                        showRemainingTime = showRemainingTime,
+                        onToggleRemainingTime = {
+                            showRemainingTime = !showRemainingTime
+                            lastInteractionTick++
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -3313,6 +3558,9 @@ fun VideoPlayerScreen(
                         val nextMode = modes[(modes.indexOf(scaleMode) + 1) % modes.size]
                         scaleMode = nextMode
                         zoomScale = 1.0f
+                        playerHudPrefs.edit()
+                            .putString("savedGlobalAspectRatio", nextMode.name)
+                            .apply()
                         persistCurrentVideoMemory()
                         showCenterToast(nextMode.label)
                         lastInteractionTick++
@@ -3653,6 +3901,9 @@ fun VideoPlayerScreen(
                     playbackSpeed = clamped
                     exoPlayer.setPlaybackSpeed(clamped)
                     exoPlayer.playbackParameters = PlaybackParameters(clamped)
+                    playerHudPrefs.edit()
+                        .putFloat("savedGlobalPlaybackSpeed", clamped)
+                        .apply()
                     lastInteractionTick++
                 },
                 onClose = {
@@ -4001,6 +4252,9 @@ fun VideoPlayerScreen(
                             val nextMode = modes[(modes.indexOf(scaleMode) + 1) % modes.size]
                             scaleMode = nextMode
                             zoomScale = 1.0f
+                            playerHudPrefs.edit()
+                                .putString("savedGlobalAspectRatio", nextMode.name)
+                                .apply()
                             persistCurrentVideoMemory()
                             showCenterToast(nextMode.label)
                             activeDrawer = PlayerDrawerType.NONE
@@ -4040,6 +4294,11 @@ fun VideoPlayerScreen(
                         },
                         onClose = {
                             activeDrawer = PlayerDrawerType.NONE
+                            lastInteractionTick++
+                        },
+                        onOpenDisplayInPlayback = {
+                            activeDrawer = PlayerDrawerType.NONE
+                            showDisplayInPlaybackDialog = true
                             lastInteractionTick++
                         }
                     )
@@ -4130,6 +4389,29 @@ fun VideoPlayerScreen(
                 onRenameVideoFromPlayer(currentVideo, newBase)
                 showCenterToast("Renamed to $newBase")
             }
+        )
+    }
+
+    if (showDisplayInPlaybackDialog) {
+        DisplayInPlaybackDialog(
+            initialShowRemainingTime = showPlaybackRemainingTime,
+            initialShowClock = showPlaybackClock,
+            initialShowBattery = showPlaybackBattery,
+            initialPosition = playbackStatusPosition,
+            onConfirm = { remTime, clock, battery, pos ->
+                showPlaybackRemainingTime = remTime
+                showPlaybackClock = clock
+                showPlaybackBattery = battery
+                playbackStatusPosition = pos
+                playerHudPrefs.edit()
+                    .putBoolean("showPlaybackRemainingTime", remTime)
+                    .putBoolean("showPlaybackClock", clock)
+                    .putBoolean("showPlaybackBattery", battery)
+                    .putString("playbackStatusPosition", pos)
+                    .apply()
+                showDisplayInPlaybackDialog = false
+            },
+            onDismiss = { showDisplayInPlaybackDialog = false }
         )
     }
 
@@ -4343,9 +4625,12 @@ private fun OnlineSubtitleSearchDialog(
 }
 
 /**
- * Opposite-Side Vertical Pill Slider (`44.dp` wide, `180.dp` tall, `#CC141418`):
+ * Opposite-Side Vertical Pill Slider (`48.dp` wide, `186.dp` tall, `#CC141418`):
  * - Brightness: Left-side vertical swipe -> pinned to RIGHT edge with Sun icon + %
  * - Volume: Right-side vertical swipe -> pinned to LEFT edge with Speaker icon + % (100%-200% in amber/blue boost tint)
+ * - Directly interactive via `pointerInput` (`detectTapGestures` and `detectVerticalDragGestures`) when visible:
+ *   tapping or dragging along the slider sets its value proportionally to the vertical touch position,
+ *   consumes pointer events so background half-screen swipe gestures do not fire, and resets the auto-hide timer.
  */
 @Composable
 private fun VerticalEdgeSliderPill(
@@ -4353,9 +4638,29 @@ private fun VerticalEdgeSliderPill(
     fraction: Float,
     labelText: String,
     isBoostActive: Boolean = false,
+    onFractionChanged: (Float) -> Unit = {},
+    onInteractionActiveChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val clamped = fraction.coerceIn(0f, 1f)
+    val latestOnFractionChanged by rememberUpdatedState(onFractionChanged)
+    val latestOnInteractionActiveChanged by rememberUpdatedState(onInteractionActiveChanged)
+    var trackTopInRootY by remember { mutableFloatStateOf(0f) }
+    var trackHeightPx by remember { mutableFloatStateOf(0f) }
+    var pillTopInRootY by remember { mutableFloatStateOf(0f) }
+    var pillHeightPx by remember { mutableFloatStateOf(0f) }
+
+    fun resolveFractionFromLocalY(localY: Float): Float {
+        val rootY = pillTopInRootY + localY
+        return if (trackHeightPx > 1f) {
+            (1f - ((rootY - trackTopInRootY) / trackHeightPx)).coerceIn(0f, 1f)
+        } else {
+            val fallbackTop = pillHeightPx * 0.20f
+            val fallbackBottom = (pillHeightPx * 0.80f).coerceAtLeast(fallbackTop + 1f)
+            (1f - ((localY - fallbackTop) / (fallbackBottom - fallbackTop))).coerceIn(0f, 1f)
+        }
+    }
+
     val fillBrush = if (isBoostActive) {
         Brush.verticalGradient(listOf(Color(0xFFF59E0B), Color(0xFF38BDF8)))
     } else {
@@ -4368,6 +4673,10 @@ private fun VerticalEdgeSliderPill(
         modifier = modifier
             .width(48.dp)
             .height(186.dp)
+            .onGloballyPositioned { coords ->
+                pillTopInRootY = coords.positionInParent().y
+                pillHeightPx = coords.size.height.toFloat()
+            }
             .clip(RoundedCornerShape(24.dp))
             .background(PlayerVerticalSliderBg)
             .border(
@@ -4375,6 +4684,37 @@ private fun VerticalEdgeSliderPill(
                 color = if (isBoostActive) Color(0xFFF59E0B).copy(alpha = 0.7f) else PlayerHudGlassBorder,
                 shape = RoundedCornerShape(24.dp)
             )
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = { offset ->
+                        latestOnInteractionActiveChanged(true)
+                        latestOnFractionChanged(resolveFractionFromLocalY(offset.y))
+                        try {
+                            awaitRelease()
+                        } finally {
+                            latestOnInteractionActiveChanged(false)
+                        }
+                    }
+                )
+            }
+            .pointerInput(Unit) {
+                detectVerticalDragGestures(
+                    onDragStart = { startOffset ->
+                        latestOnInteractionActiveChanged(true)
+                        latestOnFractionChanged(resolveFractionFromLocalY(startOffset.y))
+                    },
+                    onVerticalDrag = { change, _ ->
+                        change.consume()
+                        latestOnFractionChanged(resolveFractionFromLocalY(change.position.y))
+                    },
+                    onDragEnd = {
+                        latestOnInteractionActiveChanged(false)
+                    },
+                    onDragCancel = {
+                        latestOnInteractionActiveChanged(false)
+                    }
+                )
+            }
             .padding(vertical = 12.dp, horizontal = 6.dp)
     ) {
         Icon(
@@ -4389,6 +4729,10 @@ private fun VerticalEdgeSliderPill(
                 .width(6.dp)
                 .weight(1f)
                 .padding(vertical = 8.dp)
+                .onGloballyPositioned { coords ->
+                    trackTopInRootY = pillTopInRootY + coords.positionInParent().y
+                    trackHeightPx = coords.size.height.toFloat()
+                }
                 .clip(RoundedCornerShape(999.dp))
                 .background(Color.White.copy(alpha = 0.25f)),
             contentAlignment = Alignment.BottomCenter
@@ -4408,6 +4752,121 @@ private fun VerticalEdgeSliderPill(
             fontSize = 10.sp,
             fontWeight = FontWeight.Bold
         )
+    }
+}
+
+private fun formatDuration(ms: Long): String = formatDurationMillis(ms)
+
+/**
+ * XPlayer-Style Translucent Full-Screen Status Overlay (`!areControlsVisible`):
+ * - Soft translucent white (`Color.White.copy(alpha = 0.42f)`), `12.sp`, `FontWeight.Normal`,
+ *   `maxLines = 1`, `softWrap = false`, paired with a very soft dark drop shadow
+ *   (`Shadow(color = Color.Black.copy(alpha = 0.35f), blurRadius = 2f)`) and no solid background box.
+ * - Left side: live remaining time (`"-${formatDuration((durationMs - currentPositionMs).coerceAtLeast(0L))}"`)
+ *   when `showPlaybackRemainingTime` is checked.
+ * - Right side: dynamic battery icon (charging bolt when plugged in, subtle `alpha = 0.65f` red tint when `<= 15%`) + battery %
+ *   when `showPlaybackBattery` is checked, alongside current local device time when `showPlaybackClock` is checked.
+ */
+@Composable
+private fun PlaybackFullscreenStatusOverlay(
+    showRemainingTime: Boolean,
+    remainingTimeText: String,
+    showClock: Boolean,
+    clockText: String,
+    showBattery: Boolean,
+    batteryPercent: Int,
+    isCharging: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val translucentWhite = Color.White.copy(alpha = 0.42f)
+    val softDropShadow = remember {
+        Shadow(
+            color = Color.Black.copy(alpha = 0.35f),
+            blurRadius = 2f
+        )
+    }
+    val statusTextStyle = remember(softDropShadow) {
+        TextStyle(shadow = softDropShadow)
+    }
+
+    val clampedBattery = batteryPercent.coerceIn(0, 100)
+    val isLowBattery = !isCharging && clampedBattery <= 15
+    val batteryTint = if (isLowBattery) {
+        Color(0xFFF87171).copy(alpha = 0.65f)
+    } else {
+        translucentWhite
+    }
+    val batteryIcon = when {
+        isCharging -> Icons.Filled.BatteryChargingFull
+        isLowBattery -> Icons.Filled.BatteryAlert
+        else -> Icons.Filled.BatteryFull
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        // Left side: Live Remaining Time
+        if (showRemainingTime) {
+            Text(
+                text = remainingTimeText,
+                color = translucentWhite,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Normal,
+                maxLines = 1,
+                softWrap = false,
+                style = statusTextStyle,
+                modifier = Modifier.testTag("playback_status_remaining_time")
+            )
+        } else {
+            Spacer(modifier = Modifier.width(1.dp))
+        }
+
+        // Right side: Battery icon + Battery % alongside Clock
+        if (showBattery || showClock) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (showBattery) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.testTag("playback_status_battery")
+                    ) {
+                        Icon(
+                            imageVector = batteryIcon,
+                            contentDescription = null,
+                            tint = batteryTint,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "$clampedBattery%",
+                            color = batteryTint,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Normal,
+                            maxLines = 1,
+                            softWrap = false,
+                            style = statusTextStyle
+                        )
+                    }
+                }
+
+                if (showClock) {
+                    Text(
+                        text = clockText,
+                        color = translucentWhite,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Normal,
+                        maxLines = 1,
+                        softWrap = false,
+                        style = statusTextStyle,
+                        modifier = Modifier.testTag("playback_status_clock")
+                    )
+                }
+            }
+        }
     }
 }
 

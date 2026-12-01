@@ -28,9 +28,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import android.content.Context
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AccessTime
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.Headset
@@ -66,6 +69,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -109,9 +113,32 @@ fun PlayerSettingsScreen(
 ) {
     BackHandler { onBack() }
 
+    val context = LocalContext.current
     val palette = LocalExtendedPalette.current
+    val playerHudPrefs = remember(context) {
+        context.applicationContext.getSharedPreferences("aura_player_hud_prefs", Context.MODE_PRIVATE)
+    }
+    var showPlaybackRemainingTime by remember(playerHudPrefs) {
+        mutableStateOf(playerHudPrefs.getBoolean("showPlaybackRemainingTime", true))
+    }
+    var showPlaybackClock by remember(playerHudPrefs) {
+        mutableStateOf(playerHudPrefs.getBoolean("showPlaybackClock", true))
+    }
+    var showPlaybackBattery by remember(playerHudPrefs) {
+        mutableStateOf(playerHudPrefs.getBoolean("showPlaybackBattery", true))
+    }
+    var playbackStatusPosition by remember(playerHudPrefs) {
+        mutableStateOf(playerHudPrefs.getString("playbackStatusPosition", "Top") ?: "Top")
+    }
+    var rememberAspectRatio by remember(playerHudPrefs) {
+        mutableStateOf(playerHudPrefs.getBoolean("rememberAspectRatio", false))
+    }
+    var rememberPlaybackSpeed by remember(playerHudPrefs) {
+        mutableStateOf(playerHudPrefs.getBoolean("rememberPlaybackSpeed", false))
+    }
     var showOrientationDialog by remember { mutableStateOf(false) }
     var showBrightnessModeDialog by remember { mutableStateOf(false) }
+    var showDisplayInPlaybackDialog by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
     val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -228,8 +255,59 @@ fun PlayerSettingsScreen(
                         subtitle = settings.brightnessMemoryMode.rowSubtitle,
                         badgeText = settings.brightnessMemoryMode.label,
                         onClick = { showBrightnessModeDialog = true },
-                        showDivider = false,
+                        showDivider = true,
                         testTag = "settings_remember_brightness_row"
+                    )
+
+                    PsSwitchRow(
+                        icon = Icons.Filled.AspectRatio,
+                        title = "Remember aspect ratio",
+                        subtitle = "Restore last selected video resize mode across videos",
+                        checked = rememberAspectRatio,
+                        onCheckedChange = { enabled ->
+                            rememberAspectRatio = enabled
+                            playerHudPrefs.edit()
+                                .putBoolean("rememberAspectRatio", enabled)
+                                .apply()
+                        },
+                        showDivider = true,
+                        testTag = "switch_remember_aspect_ratio"
+                    )
+
+                    PsSwitchRow(
+                        icon = Icons.Filled.Speed,
+                        title = "Remember playback speed",
+                        subtitle = "Restore last used playback speed across videos",
+                        checked = rememberPlaybackSpeed,
+                        onCheckedChange = { enabled ->
+                            rememberPlaybackSpeed = enabled
+                            playerHudPrefs.edit()
+                                .putBoolean("rememberPlaybackSpeed", enabled)
+                                .apply()
+                        },
+                        showDivider = false,
+                        testTag = "switch_remember_playback_speed"
+                    )
+                }
+            }
+
+            // Section | Display
+            item(key = "sec_display_in_playback") {
+                PsFrostedSection(title = "| Display") {
+                    val activeCount = listOf(
+                        showPlaybackRemainingTime,
+                        showPlaybackClock,
+                        showPlaybackBattery
+                    ).count { it }
+                    val statusBadge = if (activeCount == 0) "Off" else playbackStatusPosition
+                    PsActionRow(
+                        icon = Icons.Filled.AccessTime,
+                        title = "Show status bar during playback",
+                        subtitle = "Remaining time, clock, battery, etc.",
+                        badgeText = statusBadge,
+                        onClick = { showDisplayInPlaybackDialog = true },
+                        showDivider = false,
+                        testTag = "settings_show_status_bar_during_playback_row"
                     )
                 }
             }
@@ -287,6 +365,29 @@ fun PlayerSettingsScreen(
                 showBrightnessModeDialog = false
             },
             onDismiss = { showBrightnessModeDialog = false }
+        )
+    }
+
+    if (showDisplayInPlaybackDialog) {
+        DisplayInPlaybackDialog(
+            initialShowRemainingTime = showPlaybackRemainingTime,
+            initialShowClock = showPlaybackClock,
+            initialShowBattery = showPlaybackBattery,
+            initialPosition = playbackStatusPosition,
+            onConfirm = { remTime, clock, battery, pos ->
+                showPlaybackRemainingTime = remTime
+                showPlaybackClock = clock
+                showPlaybackBattery = battery
+                playbackStatusPosition = pos
+                playerHudPrefs.edit()
+                    .putBoolean("showPlaybackRemainingTime", remTime)
+                    .putBoolean("showPlaybackClock", clock)
+                    .putBoolean("showPlaybackBattery", battery)
+                    .putString("playbackStatusPosition", pos)
+                    .apply()
+                showDisplayInPlaybackDialog = false
+            },
+            onDismiss = { showDisplayInPlaybackDialog = false }
         )
     }
 }
@@ -620,13 +721,17 @@ private fun PsActionRow(
         ) {
             PsIconBadge(icon = icon)
             Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp)
+            ) {
                 Text(
                     text = title,
                     color = palette.primaryText,
                     fontSize = 14.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 if (!subtitle.isNullOrBlank()) {
@@ -635,12 +740,11 @@ private fun PsActionRow(
                         text = subtitle,
                         color = palette.secondaryText,
                         fontSize = 12.sp,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
-            Spacer(modifier = Modifier.width(8.dp))
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
@@ -871,13 +975,17 @@ private fun PsSwitchRow(
         ) {
             PsIconBadge(icon = icon)
             Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp)
+            ) {
                 Text(
                     text = title,
                     color = palette.primaryText,
                     fontSize = 14.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(2.dp))
@@ -888,7 +996,6 @@ private fun PsSwitchRow(
                     lineHeight = 16.sp
                 )
             }
-            Spacer(modifier = Modifier.width(8.dp))
             CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
                 Switch(
                     checked = checked,

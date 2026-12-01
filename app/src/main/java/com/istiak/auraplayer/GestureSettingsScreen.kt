@@ -551,13 +551,17 @@ private fun GsHighlightSwitchRow(
         ) {
             GsIconBadge(icon = icon)
             Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp)
+            ) {
                 Text(
                     text = title,
                     color = palette.primaryText,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(1.dp))
@@ -568,7 +572,6 @@ private fun GsHighlightSwitchRow(
                     lineHeight = 15.sp
                 )
             }
-            Spacer(modifier = Modifier.width(8.dp))
             CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
                 Switch(
                     checked = checked,

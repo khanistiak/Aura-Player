@@ -5,6 +5,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -87,6 +88,8 @@ fun SeekBarWithFloatingTooltip(
     onSeekCommit: (Long) -> Unit,
     seekBarTestTag: String,
     showTimestamps: Boolean,
+    showRemainingTime: Boolean = false,
+    onToggleRemainingTime: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
@@ -127,12 +130,12 @@ fun SeekBarWithFloatingTooltip(
             )
 
             if (showTimestamps) {
-                Spacer(modifier = Modifier.width(12.dp))
-                Text(
-                    text = formatDurationMillis(durationMs),
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
+                Spacer(modifier = Modifier.width(6.dp))
+                SeekDurationOrRemainingLabel(
+                    positionProvider = positionProvider,
+                    durationMs = durationMs,
+                    showRemainingTime = showRemainingTime,
+                    onToggleRemainingTime = onToggleRemainingTime
                 )
             }
         }
@@ -213,8 +216,47 @@ private fun SeekTimestampLabel(
         text = formatDurationMillis(displayedSecond * 1000L),
         color = Color.White,
         fontSize = 13.sp,
-        fontWeight = FontWeight.SemiBold
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        softWrap = false
     )
+}
+
+@Composable
+private fun SeekDurationOrRemainingLabel(
+    positionProvider: () -> Long,
+    durationMs: Long,
+    showRemainingTime: Boolean,
+    onToggleRemainingTime: () -> Unit
+) {
+    val remainingSecond by remember(positionProvider, durationMs) {
+        derivedStateOf {
+            ((durationMs - positionProvider().coerceAtLeast(0L)).coerceAtLeast(0L)) / 1000L
+        }
+    }
+    val labelText = if (showRemainingTime) {
+        "-${formatDurationMillis(remainingSecond * 1000L)}"
+    } else {
+        formatDurationMillis(durationMs)
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onToggleRemainingTime)
+            .padding(horizontal = 6.dp, vertical = 6.dp)
+            .testTag("player_duration_remaining_toggle")
+    ) {
+        Text(
+            text = labelText,
+            color = Color.White,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
 }
 
 /**
