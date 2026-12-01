@@ -16,8 +16,8 @@ android {
     applicationId = "com.istiak.auraplayer"
     minSdk = 24
     targetSdk = 36
-    versionCode = 281
-    versionName = "2.8.1"
+    versionCode = 291
+    versionName = "2.9.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
