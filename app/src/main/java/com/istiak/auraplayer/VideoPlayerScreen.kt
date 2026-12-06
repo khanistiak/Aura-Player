@@ -18,6 +18,7 @@ import android.graphics.drawable.Icon as AndroidIcon
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.media.audiofx.BassBoost
+import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
@@ -48,7 +49,10 @@ import androidx.annotation.OptIn
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateOffsetAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
@@ -149,6 +153,7 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.WbSunny
+import androidx.compose.material.icons.rounded.ZoomOutMap
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -156,6 +161,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
@@ -190,6 +196,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
@@ -217,6 +224,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -274,6 +282,8 @@ import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.math.PI
 import kotlin.math.abs
@@ -335,7 +345,8 @@ private enum class ActiveGestureType {
     BRIGHTNESS,
     VOLUME,
     SCRUB,
-    PINCH
+    PINCH,
+    PAN
 }
 
 private sealed class CenterBannerState {
@@ -443,7 +454,7 @@ fun VideoPlayerScreen(
     settings: AppSettingsState,
     initialSavedPositionMs: Long = 0L,
     forceResumeOnStart: Boolean = false,
-    onSavePlaybackProgress: (VideoItem, Long, Long) -> Unit,
+    onSavePlaybackProgress: (VideoItem, Long, Long, Boolean) -> Unit,
     onSaveBrightnessPreference: (videoUriKey: String, brightness: Float) -> Unit = { _, _ -> },
     onOpenSettingsFromPlayer: () -> Unit = {},
     onShareVideo: (VideoItem) -> Unit = {},
@@ -482,7 +493,13 @@ fun VideoPlayerScreen(
     }
     var preservedReloadPositionMs by remember { mutableLongStateOf(-1L) }
 
-    // Configure DefaultRenderersFactory + FFmpeg audio extension + AudioAttributes + AudioFocus
+    val liveSubtitleSyncOffsetMs = remember { AtomicLong(0L) }
+    val embeddedCueCache = remember { EmbeddedSubtitleCueCache() }
+    var embeddedCueRevision by remember { mutableIntStateOf(0) }
+    val subtitleMainHandler = remember { Handler(Looper.getMainLooper()) }
+    val pendingEmbeddedCueNotify = remember { AtomicBoolean(false) }
+
+    // Configure SyncOffsetRenderersFactory (DefaultRenderersFactory + live TextRenderer sync) + FFmpeg audio extension + AudioAttributes + AudioFocus
     val exoPlayer = remember(activeDecoderMode) {
         val extensionMode = when {
             activeDecoderMode == DecoderPriority.HW && !useSwAudioDecoder ->
@@ -491,7 +508,19 @@ fun VideoPlayerScreen(
                 DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
             else -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
         }
-        val renderersFactory = DefaultRenderersFactory(context).apply {
+        val renderersFactory = SyncOffsetRenderersFactory(
+            context = context,
+            syncOffsetMsProvider = { liveSubtitleSyncOffsetMs.get() },
+            embeddedCueCache = embeddedCueCache,
+            onEmbeddedCueCached = {
+                if (pendingEmbeddedCueNotify.compareAndSet(false, true)) {
+                    subtitleMainHandler.post {
+                        pendingEmbeddedCueNotify.set(false)
+                        embeddedCueRevision++
+                    }
+                }
+            }
+        ).apply {
             setEnableDecoderFallback(true)
             setExtensionRendererMode(extensionMode)
         }
@@ -523,9 +552,41 @@ fun VideoPlayerScreen(
     var currentPositionMs by remember { mutableLongStateOf(0L) }
     var pendingSeekPositionMs by remember(currentVideo.id) { mutableStateOf<Long?>(null) }
     var pendingSeekTimestampMs by remember(currentVideo.id) { mutableLongStateOf(0L) }
-    var isScrubbing by remember { mutableStateOf(false) }
+    var isHorizontalSwipeScrubbing by remember { mutableStateOf(false) }
+    var isSeekbarScrubbing by remember { mutableStateOf(false) }
+    val isScrubbing = isHorizontalSwipeScrubbing || isSeekbarScrubbing
     var scrubPositionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(currentVideo.durationMs.coerceAtLeast(1000L)) }
+    val seekThumbnailProvider = remember(context) {
+        SeekThumbnailProvider(context.applicationContext)
+    }
+    LaunchedEffect(
+        seekThumbnailProvider,
+        currentVideo.uri,
+        currentVideo.width,
+        currentVideo.height,
+        currentVideo.rotationDegrees
+    ) {
+        seekThumbnailProvider.setVideoUri(
+            videoUri = currentVideo.uri,
+            initialIsPortrait = currentVideo.isPortraitVideo
+        )
+    }
+    var hasScrubbedInSession by remember(currentVideo.uri) { mutableStateOf(false) }
+    val activeScrubBucketMs = if (isScrubbing) seekThumbnailProvider.bucketFor(scrubPositionMs) else -1L
+    LaunchedEffect(seekThumbnailProvider, currentVideo.uri, isScrubbing, activeScrubBucketMs) {
+        if (isScrubbing && activeScrubBucketMs >= 0L) {
+            hasScrubbedInSession = true
+            seekThumbnailProvider.requestThumbnail(currentVideo.uri, activeScrubBucketMs)
+        } else if (hasScrubbedInSession) {
+            seekThumbnailProvider.onScrubEnded(currentVideo.uri, scrubPositionMs)
+        }
+    }
+    DisposableEffect(seekThumbnailProvider) {
+        onDispose {
+            seekThumbnailProvider.release()
+        }
+    }
     var activePlayerView by remember { mutableStateOf<PlayerView?>(null) }
     var playbackSpeed by remember {
         val rememberSpeed = playerHudPrefs.getBoolean("rememberPlaybackSpeed", false)
@@ -548,6 +609,40 @@ fun VideoPlayerScreen(
         mutableStateOf(initialMode)
     }
     var zoomScale by remember { mutableFloatStateOf(1.0f) }
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var playerSurfaceSizePx by remember { mutableStateOf(IntSize.Zero) }
+    var isZoomOrPanGestureActive by remember { mutableStateOf(false) }
+    var showZoomMiniMap by remember { mutableStateOf(false) }
+
+    val animatedZoomScale by animateFloatAsState(
+        targetValue = zoomScale,
+        animationSpec = if (isZoomOrPanGestureActive) {
+            snap()
+        } else {
+            spring(dampingRatio = 0.85f, stiffness = 420f)
+        },
+        label = "video_zoom_scale"
+    )
+    val animatedPanOffset by animateOffsetAsState(
+        targetValue = panOffset,
+        animationSpec = if (isZoomOrPanGestureActive) {
+            snap()
+        } else {
+            spring(dampingRatio = 0.85f, stiffness = 420f)
+        },
+        label = "video_pan_offset"
+    )
+
+    LaunchedEffect(zoomScale, panOffset, isZoomOrPanGestureActive) {
+        if (zoomScale <= 1.05f) {
+            showZoomMiniMap = false
+        } else if (isZoomOrPanGestureActive) {
+            showZoomMiniMap = true
+        } else if (showZoomMiniMap) {
+            delay(1800L)
+            showZoomMiniMap = false
+        }
+    }
 
     var isControlsVisible by remember { mutableStateOf(true) }
     var isScreenLocked by remember { mutableStateOf(false) }
@@ -582,6 +677,7 @@ fun VideoPlayerScreen(
     var activeDrawer by remember { mutableStateOf(PlayerDrawerType.NONE) }
     var lastNonNoneDrawer by remember { mutableStateOf(PlayerDrawerType.AUDIO) }
     var showSpeedBar by remember { mutableStateOf(false) }
+    var showSubtitleSyncBar by remember { mutableStateOf(false) }
     var showDecoderDialog by remember { mutableStateOf(false) }
     var showSleepTimerDialog by remember { mutableStateOf(false) }
     var showInfoDialog by remember { mutableStateOf(false) }
@@ -589,6 +685,8 @@ fun VideoPlayerScreen(
     var showOnlineSubtitleDialog by remember { mutableStateOf(false) }
     var showLeaveConfirmDialog by remember { mutableStateOf(false) }
     var showDisplayInPlaybackDialog by remember { mutableStateOf(false) }
+    var showGesturesGuide by remember { mutableStateOf(false) }
+    var wasPlayingBeforeGesturesGuide by remember { mutableStateOf(false) }
     var isExtraRibbonExpanded by remember { mutableStateOf(false) }
 
     // Playback tools
@@ -628,7 +726,12 @@ fun VideoPlayerScreen(
     var audioSyncOffsetMs by remember { mutableIntStateOf(0) }
     var stereoMode by remember { mutableStateOf(StereoMode.STEREO) }
     var subtitleSyncOffsetMs by remember { mutableLongStateOf(0L) }
+    var lastExoSyncedOffsetMs by remember(currentVideo.uri) { mutableLongStateOf(0L) }
     var subtitleSpeed by remember { mutableFloatStateOf(1.0f) }
+
+    SideEffect {
+        liveSubtitleSyncOffsetMs.set(subtitleSyncOffsetMs)
+    }
 
     val subtitlePreferences = remember(context) {
         SubtitlePreferences(context.applicationContext)
@@ -642,6 +745,35 @@ fun VideoPlayerScreen(
     }
     var activeCueLines by remember(currentVideo.id, currentVideo.uri) {
         mutableStateOf<List<String>>(emptyList())
+    }
+    var parsedExternalSubtitlesById by remember(currentVideo.uri) {
+        mutableStateOf<Map<String, List<TimedSubtitleCue>>>(emptyMap())
+    }
+    LaunchedEffect(externalSubtitleUris) {
+        val parsedMap = mutableMapOf<String, List<TimedSubtitleCue>>()
+        externalSubtitleUris.forEachIndexed { idx, (subUri, subMime, _) ->
+            val cues = SubtitleSyncEngine.loadAndParseExternalSubtitle(context, subUri, subMime)
+            if (cues.isNotEmpty()) {
+                parsedMap["ext_${idx + 1}"] = cues
+            }
+        }
+        parsedExternalSubtitlesById = parsedMap
+    }
+    val selectedSubtitleTrack = remember(subtitleTracks, selectedSubtitleGroupIdx, selectedSubtitleTrackIdx) {
+        subtitleTracks.firstOrNull { it.isSelected }
+            ?: subtitleTracks.firstOrNull {
+                it.groupIndex == selectedSubtitleGroupIdx && it.trackIndex == selectedSubtitleTrackIdx
+            }
+    }
+    val activeExternalCues = remember(selectedSubtitleTrack, parsedExternalSubtitlesById) {
+        val track = selectedSubtitleTrack
+        val byId = track?.formatId?.let { parsedExternalSubtitlesById[it] }
+        when {
+            byId != null -> byId
+            track?.isExternal == true && parsedExternalSubtitlesById.size == 1 ->
+                parsedExternalSubtitlesById.values.firstOrNull()
+            else -> null
+        }
     }
     var bottomHudHeightPx by remember { mutableIntStateOf(0) }
     val bottomHudHeightDp = with(LocalDensity.current) {
@@ -683,10 +815,12 @@ fun VideoPlayerScreen(
         mutableFloatStateOf(1f)
     }
 
-    // Equalizer state
+    // Equalizer & Audio Night Mode state
     var eqPreset by remember { mutableStateOf(EqPreset.NORMAL) }
     val eqBandsDb = remember { mutableStateListOf(0f, 0f, 0f, 0f, 0f) }
     var bassBoostStrength by remember { mutableFloatStateOf(0f) }
+    var isAudioNightModeEnabled by remember { mutableStateOf(false) }
+    var isNightModeFallbackActive by remember { mutableStateOf(false) }
 
     var lastInteractionTick by remember { mutableIntStateOf(0) }
     var toastTriggerTick by remember { mutableIntStateOf(0) }
@@ -809,7 +943,10 @@ fun VideoPlayerScreen(
         mutableFloatStateOf((curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 2.0f))
     }
 
-    fun persistCurrentVideoMemory(positionOverrideMs: Long? = null) {
+    fun persistCurrentVideoMemory(
+        positionOverrideMs: Long? = null,
+        isPlaybackEnded: Boolean = false
+    ) {
         val effectiveDuration = exoPlayer.duration.takeIf { it > 0L }
             ?: durationMs.takeIf { it > 0L }
             ?: currentVideo.durationMs.coerceAtLeast(0L)
@@ -817,7 +954,9 @@ fun VideoPlayerScreen(
             ?: pendingResumePromptMs
             ?: exoPlayer.currentPosition
         val pos = rawPos.coerceAtLeast(0L)
-        onSavePlaybackProgress(currentVideo, pos, effectiveDuration)
+        val effectiveEnded = isPlaybackEnded ||
+            (positionOverrideMs == null && exoPlayer.playbackState == Player.STATE_ENDED)
+        onSavePlaybackProgress(currentVideo, pos, effectiveDuration, effectiveEnded)
         coroutineScope.launch {
             withContext(NonCancellable) {
                 playbackMemoryRepository.saveMemory(
@@ -839,8 +978,8 @@ fun VideoPlayerScreen(
         }
     }
 
-    val latestPersistCurrentVideoMemory by rememberUpdatedState<(Long?) -> Unit> { posOverride ->
-        persistCurrentVideoMemory(posOverride)
+    val latestPersistCurrentVideoMemory by rememberUpdatedState<(Long?, Boolean) -> Unit> { posOverride, ended ->
+        persistCurrentVideoMemory(posOverride, ended)
     }
     val latestPendingResumePromptMs by rememberUpdatedState(pendingResumePromptMs)
     val latestCurrentVideo by rememberUpdatedState(currentVideo)
@@ -961,36 +1100,68 @@ fun VideoPlayerScreen(
         }
     }
 
-    // AudioFX Equalizer + BassBoost + LoudnessEnhancer (200% Software Volume Boost) attached to ExoPlayer's audioSessionId
+    // AudioFX Equalizer + BassBoost + LoudnessEnhancer (200% Volume Boost) + DynamicsProcessing (Night Mode)
     var activeAudioSessionId by remember(exoPlayer) {
         mutableIntStateOf(exoPlayer.audioSessionId)
     }
     val audioFxBundle = remember(exoPlayer, activeAudioSessionId) {
-        var equalizer: Equalizer? = null
-        var bassBoost: BassBoost? = null
-        var loudnessEnhancer: LoudnessEnhancer? = null
-        try {
-            if (activeAudioSessionId != C.AUDIO_SESSION_ID_UNSET && activeAudioSessionId != 0) {
-                equalizer = Equalizer(0, activeAudioSessionId).apply { enabled = true }
-                bassBoost = BassBoost(0, activeAudioSessionId).apply { enabled = true }
-                loudnessEnhancer = LoudnessEnhancer(activeAudioSessionId).apply {
+        if (activeAudioSessionId == C.AUDIO_SESSION_ID_UNSET || activeAudioSessionId <= 0) {
+            PlayerAudioFxBundle(null, null, null, null)
+        } else {
+            val equalizer = runCatching {
+                Equalizer(0, activeAudioSessionId).apply { enabled = true }
+            }.getOrNull()
+            val bassBoost = runCatching {
+                BassBoost(0, activeAudioSessionId).apply { enabled = true }
+            }.getOrNull()
+            val loudnessEnhancer = runCatching {
+                LoudnessEnhancer(activeAudioSessionId).apply {
                     enabled = true
                     setTargetGain(0)
                 }
+            }.getOrNull()
+            val dynamicsProcessing = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                createNightModeDynamicsProcessing(activeAudioSessionId)
+            } else {
+                null
             }
-        } catch (_: Exception) {
-            equalizer = null
-            bassBoost = null
-            loudnessEnhancer = null
+            PlayerAudioFxBundle(
+                equalizer = equalizer,
+                bassBoost = bassBoost,
+                loudnessEnhancer = loudnessEnhancer,
+                dynamicsProcessing = dynamicsProcessing
+            )
         }
-        Triple(equalizer, bassBoost, loudnessEnhancer)
     }
 
     DisposableEffect(audioFxBundle) {
         onDispose {
-            runCatching { audioFxBundle.first?.release() }
-            runCatching { audioFxBundle.second?.release() }
-            runCatching { audioFxBundle.third?.release() }
+            runCatching { audioFxBundle.equalizer?.release() }
+            runCatching { audioFxBundle.bassBoost?.release() }
+            runCatching { audioFxBundle.loudnessEnhancer?.release() }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching {
+                    (audioFxBundle.dynamicsProcessing as? DynamicsProcessing)?.release()
+                }
+            }
+        }
+    }
+
+    fun applyLoudnessEnhancerGain(
+        fraction: Float = volumeFraction,
+        fallbackNightMode: Boolean = isNightModeFallbackActive
+    ) {
+        // 100% -> 200% progressively applies 0 mB up to +1500 mB via LoudnessEnhancer.
+        // In Night Mode fallback (when DynamicsProcessing is unavailable), layer +450 mB safely.
+        val boostFraction = (fraction - 1.0f).coerceIn(0f, 1.0f)
+        val baseBoostMb = (boostFraction * 1500f).roundToInt()
+        val nightModeFallbackMb = if (fallbackNightMode) 450 else 0
+        val totalGainMb = (baseBoostMb + nightModeFallbackMb).coerceIn(0, 1950)
+        runCatching {
+            audioFxBundle.loudnessEnhancer?.let { enhancer ->
+                enhancer.enabled = true
+                enhancer.setTargetGain(totalGainMb)
+            }
         }
     }
 
@@ -1006,16 +1177,7 @@ fun VideoPlayerScreen(
         if (!mutedNow && exoPlayer.volume == 0f) {
             exoPlayer.volume = 1f
         }
-
-        // 100% -> 200% progressively applies 0 mB up to +1500 mB via LoudnessEnhancer
-        val boostFraction = (clamped - 1.0f).coerceIn(0f, 1.0f)
-        val targetGainMb = (boostFraction * 1500f).roundToInt()
-        runCatching {
-            audioFxBundle.third?.let { enhancer ->
-                enhancer.enabled = true
-                enhancer.setTargetGain(targetGainMb)
-            }
-        }
+        applyLoudnessEnhancerGain(fraction = clamped, fallbackNightMode = isNightModeFallbackActive)
     }
 
     fun handleHardwareVolumeKey(event: KeyEvent): Boolean {
@@ -1089,29 +1251,57 @@ fun VideoPlayerScreen(
         }
     }
 
-    fun applyEqBandsToHardware(levelsDb: List<Float>) {
-        val eq = audioFxBundle.first ?: return
+    fun applyEqBandsToHardware(
+        levelsDb: List<Float>,
+        fallbackNightMode: Boolean = isNightModeFallbackActive
+    ) {
+        val eq = audioFxBundle.equalizer ?: return
         runCatching {
             val numBands = eq.numberOfBands.toInt()
             val range = eq.bandLevelRange
             val minMb = range[0].toFloat()
             val maxMb = range[1].toFloat()
+            val speechClarityOffsetDb = listOf(-1.0f, 1.0f, 3.5f, 4.0f, 0.5f)
             for (i in 0 until minOf(numBands, levelsDb.size)) {
-                val targetMb = (levelsDb[i] * 100f).coerceIn(minMb, maxMb).toInt().toShort()
+                val clarityDb = if (fallbackNightMode) {
+                    speechClarityOffsetDb.getOrElse(i) { 0f }
+                } else {
+                    0f
+                }
+                val targetMb = ((levelsDb[i] + clarityDb) * 100f).coerceIn(minMb, maxMb).toInt().toShort()
                 eq.setBandLevel(i.toShort(), targetMb)
             }
         }
     }
 
-    LaunchedEffect(audioFxBundle) {
-        applyEqBandsToHardware(eqBandsDb.toList())
-        runCatching {
-            audioFxBundle.second?.setStrength((bassBoostStrength * 1000f).toInt().toShort())
+    LaunchedEffect(audioFxBundle, isAudioNightModeEnabled) {
+        val dpApplied = if (isAudioNightModeEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val dp = audioFxBundle.dynamicsProcessing as? DynamicsProcessing
+            if (dp != null) {
+                runCatching {
+                    dp.enabled = true
+                    dp.enabled
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching {
+                    (audioFxBundle.dynamicsProcessing as? DynamicsProcessing)?.enabled = false
+                }
+            }
+            false
         }
-        val boostFraction = (volumeFraction - 1.0f).coerceIn(0f, 1.0f)
+
+        val fallbackNow = isAudioNightModeEnabled && !dpApplied
+        isNightModeFallbackActive = fallbackNow
+
+        applyEqBandsToHardware(eqBandsDb.toList(), fallbackNightMode = fallbackNow)
         runCatching {
-            audioFxBundle.third?.setTargetGain((boostFraction * 1500f).roundToInt())
+            audioFxBundle.bassBoost?.setStrength((bassBoostStrength * 1000f).toInt().toShort())
         }
+        applyLoudnessEnhancerGain(fraction = volumeFraction, fallbackNightMode = fallbackNow)
     }
 
     // Bind ExoPlayer to PlaybackService (Media3 MediaSessionService) for lock-screen & Bluetooth controls
@@ -1173,8 +1363,15 @@ fun VideoPlayerScreen(
         }
     }
 
+    var lastLoadedVideoUri by remember { mutableStateOf<Uri?>(null) }
+
     // Load media item and restore smart per-video memory when currentVideo or activeDecoderMode changes
     LaunchedEffect(currentVideo.uri, activeDecoderMode) {
+        val isNewVideo = lastLoadedVideoUri != currentVideo.uri
+        lastLoadedVideoUri = currentVideo.uri
+        if (isNewVideo) {
+            embeddedCueCache.clear()
+        }
         hasAppliedRememberedTracks = false
         val savedMem = playbackMemoryRepository.getMemory(currentVideo.id, currentVideo.uri.toString())
         rememberedMemory = savedMem
@@ -1198,7 +1395,10 @@ fun VideoPlayerScreen(
         }
 
         if (savedMem != null) {
-            subtitleSyncOffsetMs = savedMem.subtitleSyncOffsetMs
+            val clampedSavedSync = SubtitleSyncEngine.clampOffsetMs(savedMem.subtitleSyncOffsetMs)
+            subtitleSyncOffsetMs = clampedSavedSync
+            liveSubtitleSyncOffsetMs.set(clampedSavedSync)
+            lastExoSyncedOffsetMs = clampedSavedSync
             areSubtitlesEnabled = savedMem.areSubtitlesEnabled
             selectedAudioGroupIdx = savedMem.selectedAudioGroupIndex
             selectedAudioTrackIdx = savedMem.selectedAudioTrackIndex
@@ -1217,6 +1417,10 @@ fun VideoPlayerScreen(
                     )
                 }
             }
+        } else if (isNewVideo) {
+            subtitleSyncOffsetMs = 0L
+            liveSubtitleSyncOffsetMs.set(0L)
+            lastExoSyncedOffsetMs = 0L
         }
 
         val subs = externalSubtitleUris.mapIndexed { idx, (subUri, subMime, subLabel) ->
@@ -1261,11 +1465,7 @@ fun VideoPlayerScreen(
             ?: settings.playbackPositionsMs[currentVideo.id]
             ?: 0L
         val effectiveDuration = currentVideo.durationMs.coerceAtLeast(1000L)
-        val maxPlayablePos = (effectiveDuration - 1500L).coerceAtLeast(0L)
-        val isAlreadyCompleted = effectiveDuration > 0L && (
-            rememberedPos >= maxPlayablePos ||
-                (rememberedPos.toFloat() / effectiveDuration.toFloat()) >= 0.95f
-            )
+        val isAlreadyCompleted = isVideoPositionWatched(rememberedPos, effectiveDuration)
         val resumablePos = if (isAlreadyCompleted) 0L else rememberedPos.coerceAtLeast(0L)
         val hasPartialProgress = resumablePos > 5000L
         val shouldForceResume = forceResumeOnStart && !hasConsumedForceResume &&
@@ -1296,7 +1496,7 @@ fun VideoPlayerScreen(
                 currentPositionMs = 0L
                 exoPlayer.seekTo(0L)
                 exoPlayer.playWhenReady = false
-                onSavePlaybackProgress(currentVideo, resumablePos, effectiveDuration)
+                onSavePlaybackProgress(currentVideo, resumablePos, effectiveDuration, false)
             }
             settings.resumePlaybackMode == ResumePlaybackMode.RESUME && resumablePos > 0L -> {
                 pendingResumePromptMs = null
@@ -1377,7 +1577,7 @@ fun VideoPlayerScreen(
     }
 
     fun requestPlayerExit() {
-        if (settings.confirmBeforeLeavingPlayback) {
+        if (latestSettings.confirmBeforeLeavingPlayback) {
             showLeaveConfirmDialog = true
         } else {
             persistCurrentVideoMemory()
@@ -1391,13 +1591,30 @@ fun VideoPlayerScreen(
     PredictiveBackHandler(enabled = true) { progress: Flow<BackEventCompat> ->
         try {
             progress.collect { backEvent ->
-                predictiveBackProgress = backEvent.progress.coerceIn(0f, 1f)
+                predictiveBackProgress = if (isScreenLocked) {
+                    0f
+                } else {
+                    backEvent.progress.coerceIn(0f, 1f)
+                }
             }
             predictiveBackProgress = 0f
-            if (activeDrawer != PlayerDrawerType.NONE) {
+            if (isScreenLocked) {
+                isControlsVisible = true
+                lastInteractionTick++
+            } else if (showGesturesGuide) {
+                showGesturesGuide = false
+                if (wasPlayingBeforeGesturesGuide) {
+                    exoPlayer.play()
+                }
+                wasPlayingBeforeGesturesGuide = false
+            } else if (showLeaveConfirmDialog) {
+                showLeaveConfirmDialog = false
+            } else if (activeDrawer != PlayerDrawerType.NONE) {
                 activeDrawer = PlayerDrawerType.NONE
             } else if (showSpeedBar) {
                 showSpeedBar = false
+            } else if (showSubtitleSyncBar) {
+                showSubtitleSyncBar = false
             } else {
                 requestPlayerExit()
             }
@@ -1482,11 +1699,15 @@ fun VideoPlayerScreen(
                     isTemporary2xActive = false
                     activeDrawer = PlayerDrawerType.NONE
                     showSpeedBar = false
+                    showSubtitleSyncBar = false
                     showDecoderDialog = false
                     showSleepTimerDialog = false
                     showInfoDialog = false
                     showRenameDialog = false
                     showOnlineSubtitleDialog = false
+                    showDisplayInPlaybackDialog = false
+                    showGesturesGuide = false
+                    wasPlayingBeforeGesturesGuide = false
                     showLeaveConfirmDialog = false
                     leftEdgeVolumeVisible = false
                     isVolumeDragActive = false
@@ -1627,7 +1848,7 @@ fun VideoPlayerScreen(
                     exoPlayer.playbackState != Player.STATE_ENDED &&
                     latestPendingResumePromptMs == null
                 ) {
-                    latestPersistCurrentVideoMemory(null)
+                    latestPersistCurrentVideoMemory(null, false)
                 }
             }
 
@@ -1696,9 +1917,16 @@ fun VideoPlayerScreen(
             }
 
             override fun onCues(cueGroup: CueGroup) {
-                activeCueLines = cueGroup.cues
-                    .mapNotNull { cue -> cue.text?.toString()?.trim() }
-                    .filter { it.isNotEmpty() }
+                if (!areSubtitlesEnabled) {
+                    activeCueLines = emptyList()
+                    return
+                }
+                val hasExternalTimeline = activeExternalCues != null && !subtitleStyleConfig.useEmbeddedAssStyles
+                if (!hasExternalTimeline) {
+                    activeCueLines = cueGroup.cues
+                        .mapNotNull { cue -> cue.text?.toString()?.trim() }
+                        .filter { it.isNotEmpty() }
+                }
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -1803,7 +2031,7 @@ fun VideoPlayerScreen(
                     val completedPos = exoPlayer.duration.takeIf { it > 0L }
                         ?: latestDurationMs.takeIf { it > 0L }
                         ?: latestCurrentVideo.durationMs.coerceAtLeast(1L)
-                    latestPersistCurrentVideoMemory(completedPos)
+                    latestPersistCurrentVideoMemory(completedPos, true)
                     if (sleepTimerSelection == SleepTimerSelection.EndOfVideo) {
                         coroutineScope.launch {
                             executeSleepTimerFadeAndExit()
@@ -1830,7 +2058,7 @@ fun VideoPlayerScreen(
         exoPlayer.addListener(listener)
 
         onDispose {
-            latestPersistCurrentVideoMemory(null)
+            latestPersistCurrentVideoMemory(null, exoPlayer.playbackState == Player.STATE_ENDED)
             exoPlayer.removeListener(listener)
             exoPlayer.release()
         }
@@ -2021,6 +2249,126 @@ fun VideoPlayerScreen(
         }
     }
 
+    // Immediate real-time subtitle evaluation for external files & cached embedded cues
+    val subtitleEvalPositionMs = if (isScrubbing) {
+        scrubPositionMs
+    } else {
+        pendingSeekPositionMs ?: currentPositionMs
+    }
+    LaunchedEffect(
+        areSubtitlesEnabled,
+        activeExternalCues,
+        subtitleSyncOffsetMs,
+        subtitleEvalPositionMs,
+        embeddedCueRevision,
+        subtitleStyleConfig.useEmbeddedAssStyles
+    ) {
+        if (!areSubtitlesEnabled) {
+            activeCueLines = emptyList()
+            return@LaunchedEffect
+        }
+        val externalCues = activeExternalCues
+        if (externalCues != null && !subtitleStyleConfig.useEmbeddedAssStyles) {
+            activeCueLines = SubtitleSyncEngine.activeCueLinesAt(
+                cues = externalCues,
+                playbackPositionMs = subtitleEvalPositionMs,
+                syncOffsetMs = subtitleSyncOffsetMs
+            )
+        } else if (subtitleSyncOffsetMs != 0L &&
+            embeddedCueCache.isNotEmpty() &&
+            !subtitleStyleConfig.useEmbeddedAssStyles
+        ) {
+            val snapshot = embeddedCueCache.snapshot()
+            val lookupMs = subtitleEvalPositionMs - subtitleSyncOffsetMs
+            val hasCoverage = snapshot.any {
+                lookupMs in (it.startTimeMs - 1200L)..(it.endTimeMs + 1200L)
+            }
+            if (hasCoverage) {
+                activeCueLines = SubtitleSyncEngine.activeCueLinesAt(
+                    cues = snapshot,
+                    playbackPositionMs = subtitleEvalPositionMs,
+                    syncOffsetMs = subtitleSyncOffsetMs
+                )
+            }
+        }
+    }
+
+    // High-frequency (40ms) real-time subtitle polling while playing with parsed external cues or active embedded offset
+    LaunchedEffect(
+        exoPlayer,
+        isPlaying,
+        areSubtitlesEnabled,
+        isScrubbing,
+        activeExternalCues,
+        subtitleSyncOffsetMs,
+        subtitleStyleConfig.useEmbeddedAssStyles
+    ) {
+        val needsDirectPolling = isPlaying &&
+            areSubtitlesEnabled &&
+            !isScrubbing &&
+            !subtitleStyleConfig.useEmbeddedAssStyles &&
+            (activeExternalCues != null || (subtitleSyncOffsetMs != 0L && embeddedCueCache.isNotEmpty()))
+        if (!needsDirectPolling) return@LaunchedEffect
+
+        while (true) {
+            val livePos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val externalCues = activeExternalCues
+            if (externalCues != null) {
+                val lines = SubtitleSyncEngine.activeCueLinesAt(
+                    cues = externalCues,
+                    playbackPositionMs = livePos,
+                    syncOffsetMs = subtitleSyncOffsetMs
+                )
+                if (lines != activeCueLines) {
+                    activeCueLines = lines
+                }
+            } else if (subtitleSyncOffsetMs != 0L && embeddedCueCache.isNotEmpty()) {
+                val snapshot = embeddedCueCache.snapshot()
+                val lookupMs = livePos - subtitleSyncOffsetMs
+                val hasCoverage = snapshot.any {
+                    lookupMs in (it.startTimeMs - 1200L)..(it.endTimeMs + 1200L)
+                }
+                if (hasCoverage) {
+                    val lines = SubtitleSyncEngine.activeCueLinesAt(
+                        cues = snapshot,
+                        playbackPositionMs = livePos,
+                        syncOffsetMs = subtitleSyncOffsetMs
+                    )
+                    if (lines != activeCueLines) {
+                        activeCueLines = lines
+                    }
+                }
+            }
+            delay(40L)
+        }
+    }
+
+    // Debounced SampleStream resync for embedded container tracks or native ASS/PiP SubtitleView when offset changes live
+    LaunchedEffect(
+        subtitleSyncOffsetMs,
+        activeExternalCues,
+        subtitleStyleConfig.useEmbeddedAssStyles,
+        isInPipMode,
+        areSubtitlesEnabled,
+        selectedSubtitleTrack?.id
+    ) {
+        val usesExoTextRendererDirectly = areSubtitlesEnabled &&
+            selectedSubtitleTrack != null &&
+            (activeExternalCues == null || subtitleStyleConfig.useEmbeddedAssStyles || isInPipMode)
+        if (!usesExoTextRendererDirectly) return@LaunchedEffect
+        if (subtitleSyncOffsetMs == lastExoSyncedOffsetMs) return@LaunchedEffect
+
+        delay(350L)
+        if (subtitleSyncOffsetMs != lastExoSyncedOffsetMs) {
+            lastExoSyncedOffsetMs = subtitleSyncOffsetMs
+            if (exoPlayer.playbackState == Player.STATE_READY ||
+                exoPlayer.playbackState == Player.STATE_BUFFERING
+            ) {
+                exoPlayer.seekTo(exoPlayer.currentPosition.coerceAtLeast(0L))
+            }
+        }
+    }
+
     // Periodic 2-second playback progress persistence during active playback
     LaunchedEffect(exoPlayer, isPlaying, currentVideo) {
         if (!isPlaying) return@LaunchedEffect
@@ -2099,12 +2447,14 @@ fun VideoPlayerScreen(
         lastInteractionTick,
         activeDrawer,
         showSpeedBar,
+        showSubtitleSyncBar,
         showDecoderDialog,
         showSleepTimerDialog,
         showInfoDialog,
         showRenameDialog,
         showOnlineSubtitleDialog,
         showDisplayInPlaybackDialog,
+        showGesturesGuide,
         pendingResumePromptMs
     ) {
         if (
@@ -2120,6 +2470,7 @@ fun VideoPlayerScreen(
             !showRenameDialog &&
             !showOnlineSubtitleDialog &&
             !showDisplayInPlaybackDialog &&
+            !showGesturesGuide &&
             pendingResumePromptMs == null
         ) {
             delay(3500L)
@@ -2177,8 +2528,12 @@ fun VideoPlayerScreen(
                     scaleMode.resizeMode
                 }
                 playerView.videoSurfaceView?.apply {
-                    scaleX = if (isInPipMode) 1f else zoomScale
-                    scaleY = if (isInPipMode) 1f else zoomScale
+                    val effectiveScale = if (isInPipMode) 1f else animatedZoomScale
+                    val effectivePan = if (isInPipMode || effectiveScale <= 1.01f) Offset.Zero else animatedPanOffset
+                    scaleX = effectiveScale
+                    scaleY = effectiveScale
+                    translationX = effectivePan.x
+                    translationY = effectivePan.y
                 }
                 playerView.subtitleView?.apply {
                     val showNativeSubView = areSubtitlesEnabled &&
@@ -2211,6 +2566,7 @@ fun VideoPlayerScreen(
             },
             modifier = Modifier
                 .fillMaxSize()
+                .onSizeChanged { playerSurfaceSizePx = it }
                 .testTag("exoplayer_surface_view")
         )
 
@@ -2334,110 +2690,139 @@ fun VideoPlayerScreen(
                             }
                         } else null
 
-                        do {
-                            val event = awaitPointerEvent()
-                            val canceled = event.changes.any { it.isConsumed }
-                            if (canceled) {
-                                anyConsumedByChild = true
-                                longPressJob?.cancel()
-                            } else {
-                                if (isScreenLocked) {
-                                    val pan = event.calculatePan()
-                                    if (abs(pan.x) > 18f || abs(pan.y) > 18f) {
-                                        movedSignificantly = true
-                                    }
-                                } else if (event.changes.size >= 2 && settings.pinchToZoomEnabled) {
+                        try {
+                            do {
+                                val event = awaitPointerEvent()
+                                val canceled = event.changes.any { it.isConsumed }
+                                if (canceled) {
+                                    anyConsumedByChild = true
                                     longPressJob?.cancel()
-                                    gestureType = ActiveGestureType.PINCH
-                                    movedSignificantly = true
-                                    val zoomChange = event.calculateZoom()
-                                    zoomScale = (zoomScale * zoomChange).coerceIn(1.0f, 4.0f)
-                                    val zoomBanner = CenterBannerState.Zoom((zoomScale * 100f).roundToInt())
-                                    centerBanner = zoomBanner
-                                    lastDisplayedBanner = zoomBanner
-                                    toastTriggerTick++
-                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
                                 } else {
-                                    val pan = event.calculatePan()
-                                    totalDx += pan.x
-                                    totalDy += pan.y
-
-                                    if (gestureType == ActiveGestureType.NONE && !triggeredLongPress2x) {
-                                        val touchSlop = 22f
-                                        if (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop) {
+                                    if (isScreenLocked) {
+                                        val pan = event.calculatePan()
+                                        if (abs(pan.x) > 18f || abs(pan.y) > 18f) {
                                             movedSignificantly = true
-                                            longPressJob?.cancel()
-                                            gestureType = when {
-                                                abs(totalDx) > abs(totalDy) * 1.2f && settings.horizontalSeekSwipeEnabled -> {
-                                                    isScrubbing = true
-                                                    scrubPositionMs = scrubStartPosMs
-                                                    exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-                                                    ActiveGestureType.SCRUB
-                                                }
-                                                startX < widthPx * 0.5f && settings.brightnessSwipeEnabled ->
-                                                    ActiveGestureType.BRIGHTNESS
-                                                startX >= widthPx * 0.5f && settings.volumeSwipeEnabled ->
-                                                    ActiveGestureType.VOLUME
-                                                else -> ActiveGestureType.NONE
-                                            }
                                         }
-                                    }
+                                    } else if (event.changes.size >= 2 && settings.pinchToZoomEnabled) {
+                                        longPressJob?.cancel()
+                                        gestureType = ActiveGestureType.PINCH
+                                        isZoomOrPanGestureActive = true
+                                        movedSignificantly = true
+                                        val zoomChange = event.calculateZoom()
+                                        val pinchPan = event.calculatePan()
+                                        val nextScale = (zoomScale * zoomChange).coerceIn(1.0f, 4.0f)
+                                        zoomScale = nextScale
+                                        panOffset = clampZoomPanOffset(
+                                            offset = panOffset + pinchPan,
+                                            scale = nextScale,
+                                            viewportWidth = widthPx,
+                                            viewportHeight = heightPx
+                                        )
+                                        val zoomBanner = CenterBannerState.Zoom((nextScale * 100f).roundToInt())
+                                        centerBanner = zoomBanner
+                                        lastDisplayedBanner = zoomBanner
+                                        toastTriggerTick++
+                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                    } else {
+                                        val pan = event.calculatePan()
+                                        totalDx += pan.x
+                                        totalDy += pan.y
 
-                                    when (gestureType) {
-                                        ActiveGestureType.BRIGHTNESS -> {
-                                            val delta = -pan.y / (heightPx * 0.72f)
-                                            brightnessFraction = (brightnessFraction + delta).coerceIn(0.01f, 1.0f)
-                                            activity?.window?.let { win ->
-                                                val lp = win.attributes
-                                                lp.screenBrightness = brightnessFraction
-                                                win.attributes = lp
+                                        if (gestureType == ActiveGestureType.NONE && !triggeredLongPress2x) {
+                                            val touchSlop = 22f
+                                            if (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop) {
+                                                movedSignificantly = true
+                                                longPressJob?.cancel()
+                                                gestureType = when {
+                                                    zoomScale > 1.05f && settings.pinchToZoomEnabled -> {
+                                                        isZoomOrPanGestureActive = true
+                                                        ActiveGestureType.PAN
+                                                    }
+                                                    abs(totalDx) > abs(totalDy) * 1.2f && settings.horizontalSeekSwipeEnabled -> {
+                                                        isHorizontalSwipeScrubbing = true
+                                                        isSeekbarScrubbing = false
+                                                        scrubPositionMs = scrubStartPosMs
+                                                        exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                                                        ActiveGestureType.SCRUB
+                                                    }
+                                                    startX < widthPx * 0.5f && settings.brightnessSwipeEnabled ->
+                                                        ActiveGestureType.BRIGHTNESS
+                                                    startX >= widthPx * 0.5f && settings.volumeSwipeEnabled ->
+                                                        ActiveGestureType.VOLUME
+                                                    else -> ActiveGestureType.NONE
+                                                }
                                             }
-                                            rightEdgeBrightnessVisible = true
-                                            event.changes.forEach { if (it.positionChanged()) it.consume() }
                                         }
-                                        ActiveGestureType.VOLUME -> {
-                                            // Extends up to 2.0f (200% Software Volume Boost via LoudnessEnhancer)
-                                            val delta = (-pan.y / (heightPx * 0.72f)) * 2.0f
-                                            applyVolumeAndSoftwareBoost(volumeFraction + delta)
-                                            isVolumeDragActive = true
-                                            leftEdgeVolumeVisible = true
-                                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+
+                                        when (gestureType) {
+                                            ActiveGestureType.PAN -> {
+                                                isZoomOrPanGestureActive = true
+                                                panOffset = clampZoomPanOffset(
+                                                    offset = panOffset + pan,
+                                                    scale = zoomScale,
+                                                    viewportWidth = widthPx,
+                                                    viewportHeight = heightPx
+                                                )
+                                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                            }
+                                            ActiveGestureType.BRIGHTNESS -> {
+                                                val delta = -pan.y / (heightPx * 0.72f)
+                                                brightnessFraction = (brightnessFraction + delta).coerceIn(0.01f, 1.0f)
+                                                activity?.window?.let { win ->
+                                                    val lp = win.attributes
+                                                    lp.screenBrightness = brightnessFraction
+                                                    win.attributes = lp
+                                                }
+                                                rightEdgeBrightnessVisible = true
+                                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                            }
+                                            ActiveGestureType.VOLUME -> {
+                                                // Extends up to 2.0f (200% Software Volume Boost via LoudnessEnhancer)
+                                                val delta = (-pan.y / (heightPx * 0.72f)) * 2.0f
+                                                applyVolumeAndSoftwareBoost(volumeFraction + delta)
+                                                isVolumeDragActive = true
+                                                leftEdgeVolumeVisible = true
+                                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                            }
+                                            ActiveGestureType.SCRUB -> {
+                                                // Horizontal swipe scrubbing (~150s full width at default 50 sensitivity, scaled proportionally)
+                                                val sensitivityScale = (settings.horizontalSwipeSensitivity / 50f).coerceIn(0.2f, 2.0f)
+                                                val baseScrubRangeMs = minOf(durationMs, 150_000L).coerceAtLeast(10_000L)
+                                                val normalizedDx = (totalDx / widthPx.coerceAtLeast(1f))
+                                                val deltaMs = (normalizedDx * baseScrubRangeMs * sensitivityScale).toLong()
+                                                targetScrubMs = (scrubStartPosMs + deltaMs).coerceIn(0L, durationMs)
+                                                scrubPositionMs = targetScrubMs
+                                                val activeChapter = findChapterForPosition(chapters, targetScrubMs)
+                                                val scrubBanner = CenterBannerState.Scrub(
+                                                    targetTimeMs = targetScrubMs,
+                                                    deltaMs = targetScrubMs - scrubStartPosMs,
+                                                    chapterTitle = activeChapter?.title
+                                                )
+                                                centerBanner = scrubBanner
+                                                lastDisplayedBanner = scrubBanner
+                                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                            }
+                                            else -> Unit
                                         }
-                                        ActiveGestureType.SCRUB -> {
-                                            // MX Player–style fine-resolution horizontal swipe scrubbing (~90s full width)
-                                            val sensitivityScale = (settings.horizontalSwipeSensitivity / 50f).coerceIn(0.2f, 2.0f)
-                                            val baseScrubRangeMs = minOf(durationMs, 90_000L).coerceAtLeast(10_000L)
-                                            val normalizedDx = (totalDx / widthPx.coerceAtLeast(1f))
-                                            val deltaMs = (normalizedDx * baseScrubRangeMs * sensitivityScale).toLong()
-                                            targetScrubMs = (scrubStartPosMs + deltaMs).coerceIn(0L, durationMs)
-                                            scrubPositionMs = targetScrubMs
-                                            val activeChapter = findChapterForPosition(chapters, targetScrubMs)
-                                            val scrubBanner = CenterBannerState.Scrub(
-                                                targetTimeMs = targetScrubMs,
-                                                deltaMs = targetScrubMs - scrubStartPosMs,
-                                                chapterTitle = activeChapter?.title
-                                            )
-                                            centerBanner = scrubBanner
-                                            lastDisplayedBanner = scrubBanner
-                                            event.changes.forEach { if (it.positionChanged()) it.consume() }
-                                        }
-                                        else -> Unit
                                     }
                                 }
+                            } while (event.changes.any { it.pressed })
+                        } finally {
+                            longPressJob?.cancel()
+                            if (isZoomOrPanGestureActive) {
+                                isZoomOrPanGestureActive = false
                             }
-                        } while (event.changes.any { it.pressed })
-
-                        longPressJob?.cancel()
-
-                        if (triggeredLongPress2x) {
-                            isTemporary2xActive = false
-                            exoPlayer.setPlaybackSpeed(playbackSpeed)
-                        }
-
-                        if (gestureType == ActiveGestureType.SCRUB) {
-                            performSeek(targetScrubMs, useExactSeek = true)
-                            isScrubbing = false
-                            centerBanner = null
+                            if (triggeredLongPress2x) {
+                                isTemporary2xActive = false
+                                exoPlayer.setPlaybackSpeed(playbackSpeed)
+                            }
+                            if (gestureType == ActiveGestureType.SCRUB) {
+                                performSeek(targetScrubMs, useExactSeek = true)
+                                isHorizontalSwipeScrubbing = false
+                                centerBanner = null
+                            } else if (isHorizontalSwipeScrubbing) {
+                                isHorizontalSwipeScrubbing = false
+                            }
                         }
                         if (gestureType == ActiveGestureType.BRIGHTNESS) {
                             isBrightnessDragActive = false
@@ -2477,6 +2862,8 @@ fun VideoPlayerScreen(
                                     activeDrawer = PlayerDrawerType.NONE
                                 } else if (showSpeedBar) {
                                     showSpeedBar = false
+                                } else if (showSubtitleSyncBar) {
+                                    showSubtitleSyncBar = false
                                 } else if (!isScreenLocked && settings.useSingleTapForCenterGesture && isCenterZone) {
                                     executeConfiguredTapAction(settings.doubleTapCenterAction, isRightZone = true)
                                 } else {
@@ -2500,8 +2887,8 @@ fun VideoPlayerScreen(
             areSubtitlesEnabled = areSubtitlesEnabled && !subtitleStyleConfig.useEmbeddedAssStyles,
             isInPipMode = isInPipMode,
             isScreenLocked = isScreenLocked,
-            controlsVisible = isControlsVisible && !isScreenLocked && activeDrawer == PlayerDrawerType.NONE,
-            bottomHudHeightDp = bottomHudHeightDp,
+            controlsVisible = (isControlsVisible || showSubtitleSyncBar) && !isScreenLocked && activeDrawer == PlayerDrawerType.NONE,
+            bottomHudHeightDp = if (showSubtitleSyncBar && !isControlsVisible) 88.dp else bottomHudHeightDp,
             styleConfig = subtitleStyleConfig,
             isSubtitleDrawerOpen = activeDrawer == PlayerDrawerType.SUBTITLE,
             onBottomMarginDragUpdate = { newMargin ->
@@ -2679,8 +3066,10 @@ fun VideoPlayerScreen(
         }
 
         // Exact Center Action Feedback / Seek / Zoom Pill (`Alignment.Center`)
+        // Suppress centered seek popup while dragging the seekbar thumb so only the thumb card shows.
+        val suppressCenterSeekBanner = isSeekbarScrubbing && centerBanner is CenterBannerState.Scrub
         AnimatedVisibility(
-            visible = !isInPipMode && centerBanner != null,
+            visible = !isInPipMode && centerBanner != null && !suppressCenterSeekBanner,
             enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.92f, animationSpec = tween(150)),
             exit = fadeOut(tween(200)),
             modifier = Modifier
@@ -2689,8 +3078,69 @@ fun VideoPlayerScreen(
         ) {
             val bannerToRender = centerBanner ?: lastDisplayedBanner
             if (bannerToRender != null) {
-                CenterSeekOrStatusPill(banner = bannerToRender)
+                val scrubThumbBitmap = if (bannerToRender is CenterBannerState.Scrub) {
+                    seekThumbnailProvider.getThumbnailFor(currentVideo.uri, bannerToRender.targetTimeMs)
+                } else {
+                    null
+                }
+                CenterSeekOrStatusPill(
+                    banner = bannerToRender,
+                    scrubThumbnailBitmap = scrubThumbBitmap,
+                    isPortraitThumbnail = seekThumbnailProvider.isPortraitVideo || currentVideo.isPortraitVideo
+                )
             }
+        }
+
+        // Auto-Fading Liquid Glass Viewport Mini-Map in top-right below status bar
+        AnimatedVisibility(
+            visible = !isInPipMode && !isScreenLocked && animatedZoomScale > 1.05f && showZoomMiniMap,
+            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.94f, animationSpec = tween(180)),
+            exit = fadeOut(tween(260)),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .zIndex(14f)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(top = 56.dp, end = 16.dp)
+        ) {
+            ZoomViewportMiniMap(
+                zoomScale = animatedZoomScale,
+                panOffset = animatedPanOffset,
+                viewportSize = playerSurfaceSizePx
+            )
+        }
+
+        // One-Tap "Reset Zoom" Liquid Glass Pill
+        val resetZoomTopPadding by animateDpAsState(
+            targetValue = when {
+                isControlsVisible && !isScreenLocked && activeDrawer == PlayerDrawerType.NONE -> 116.dp
+                !areControlsVisible && isAnyPlaybackStatusEnabled && playbackStatusPosition == "Top" -> 44.dp
+                else -> 16.dp
+            },
+            animationSpec = tween(durationMillis = 200),
+            label = "reset_zoom_pill_top_padding"
+        )
+        AnimatedVisibility(
+            visible = !isInPipMode &&
+                !isScreenLocked &&
+                !isTemporary2xActive &&
+                zoomScale > 1.05f &&
+                activeDrawer == PlayerDrawerType.NONE,
+            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.92f, animationSpec = tween(180)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .zIndex(14f)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(top = resetZoomTopPadding)
+        ) {
+            ResetZoomLiquidPill(
+                onResetZoom = {
+                    isZoomOrPanGestureActive = false
+                    zoomScale = 1.0f
+                    panOffset = Offset.Zero
+                    lastInteractionTick++
+                }
+            )
         }
 
         // Interactive 6-Second Tap-to-Execute Liquid Glass Playback Popup
@@ -2938,6 +3388,7 @@ fun VideoPlayerScreen(
                                 audioTracks = parsedAudio
                                 subtitleTracks = parsedSubs
                                 showSpeedBar = false
+                                showSubtitleSyncBar = false
                                 isControlsVisible = false
                                 lastNonNoneDrawer = PlayerDrawerType.SUBTITLE
                                 activeDrawer = PlayerDrawerType.SUBTITLE
@@ -3455,15 +3906,16 @@ fun VideoPlayerScreen(
                         },
                         durationMs = durationMs,
                         isPlaying = isPlaying && !isScrubbing,
-                        isScrubbing = isScrubbing,
+                        isScrubbing = isSeekbarScrubbing,
                         chapters = chapters,
                         abLoopStartMs = abRepeatStartMs,
                         abLoopEndMs = abRepeatEndMs,
                         onSeekStartOrUpdate = { targetMs ->
-                            if (!isScrubbing) {
+                            if (!isSeekbarScrubbing) {
                                 exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
                             }
-                            isScrubbing = true
+                            isHorizontalSwipeScrubbing = false
+                            isSeekbarScrubbing = true
                             scrubPositionMs = targetMs
                             centerBanner = null
                             lastInteractionTick++
@@ -3473,7 +3925,7 @@ fun VideoPlayerScreen(
                             performSeek(targetMs, useExactSeek = true)
                             centerBanner = null
                             lastInteractionTick++
-                            isScrubbing = false
+                            isSeekbarScrubbing = false
                         },
                         seekBarTestTag = "player_seek_slider",
                         showTimestamps = true,
@@ -3482,6 +3934,8 @@ fun VideoPlayerScreen(
                             showRemainingTime = !showRemainingTime
                             lastInteractionTick++
                         },
+                        seekThumbnailProvider = seekThumbnailProvider,
+                        videoUri = currentVideo.uri,
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -3557,7 +4011,9 @@ fun VideoPlayerScreen(
                         val modes = PlayerScaleMode.entries
                         val nextMode = modes[(modes.indexOf(scaleMode) + 1) % modes.size]
                         scaleMode = nextMode
+                        isZoomOrPanGestureActive = false
                         zoomScale = 1.0f
+                        panOffset = Offset.Zero
                         playerHudPrefs.edit()
                             .putString("savedGlobalAspectRatio", nextMode.name)
                             .apply()
@@ -3913,6 +4369,49 @@ fun VideoPlayerScreen(
             )
         }
 
+        // Elevated Floating Real-Time Subtitle Sync Bar (±500ms step adjustments)
+        AnimatedVisibility(
+            visible = !isInPipMode &&
+                showSubtitleSyncBar &&
+                !isScreenLocked &&
+                activeDrawer == PlayerDrawerType.NONE,
+            enter = fadeIn(tween(150)) + slideInVertically { it / 3 },
+            exit = fadeOut(tween(150)) + slideOutVertically { it / 3 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .zIndex(20f)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(
+                    bottom = if (isControlsVisible) {
+                        if (isPortrait) 184.dp else 128.dp
+                    } else {
+                        22.dp
+                    }
+                )
+        ) {
+            FloatingSubtitleSyncBar(
+                offsetMs = subtitleSyncOffsetMs,
+                onStepOffsetMs = { steps ->
+                    val clamped = SubtitleSyncEngine.stepOffsetMs(subtitleSyncOffsetMs, steps)
+                    subtitleSyncOffsetMs = clamped
+                    liveSubtitleSyncOffsetMs.set(clamped)
+                    persistCurrentVideoMemory()
+                    lastInteractionTick++
+                },
+                onResetOffset = {
+                    subtitleSyncOffsetMs = 0L
+                    liveSubtitleSyncOffsetMs.set(0L)
+                    persistCurrentVideoMemory()
+                    showCenterToast("Subtitle Sync: 0.0s")
+                    lastInteractionTick++
+                },
+                onClose = {
+                    showSubtitleSyncBar = false
+                    lastInteractionTick++
+                }
+            )
+        }
+
         // Optional compact Wavy Seekbar when HUD controls are hidden
         AnimatedVisibility(
             visible = !isInPipMode &&
@@ -3935,25 +4434,28 @@ fun VideoPlayerScreen(
                 },
                 durationMs = durationMs,
                 isPlaying = isPlaying && !isScrubbing,
-                isScrubbing = isScrubbing,
+                isScrubbing = isSeekbarScrubbing,
                 chapters = chapters,
                 abLoopStartMs = abRepeatStartMs,
                 abLoopEndMs = abRepeatEndMs,
                 onSeekStartOrUpdate = { targetMs ->
-                    if (!isScrubbing) {
+                    if (!isSeekbarScrubbing) {
                         exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
                     }
-                    isScrubbing = true
+                    isHorizontalSwipeScrubbing = false
+                    isSeekbarScrubbing = true
                     scrubPositionMs = targetMs
                     centerBanner = null
                 },
                 onSeekCommit = { targetMs ->
                     scrubPositionMs = targetMs
                     performSeek(targetMs, useExactSeek = true)
-                    isScrubbing = false
+                    isSeekbarScrubbing = false
                 },
                 seekBarTestTag = "hidden_controls_wavy_seekbar",
                 showTimestamps = false,
+                seekThumbnailProvider = seekThumbnailProvider,
+                videoUri = currentVideo.uri,
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -4058,6 +4560,14 @@ fun VideoPlayerScreen(
                         stereoMode = stereoMode,
                         selectedAudioGroupIdx = selectedAudioGroupIdx,
                         selectedAudioTrackIdx = selectedAudioTrackIdx,
+                        isNightModeEnabled = isAudioNightModeEnabled,
+                        onToggleNightMode = { enabled ->
+                            isAudioNightModeEnabled = enabled
+                            showCenterToast(
+                                if (enabled) "Night Mode: ON" else "Night Mode: OFF"
+                            )
+                            lastInteractionTick++
+                        },
                         onSelectTrack = { track ->
                             isAudioDisabled = false
                             exoPlayer.volume = if (isMuted) 0f else 1f
@@ -4177,8 +4687,18 @@ fun VideoPlayerScreen(
                             lastInteractionTick++
                         },
                         onAdjustSubtitleSyncMs = { newOffset ->
-                            subtitleSyncOffsetMs = newOffset.coerceIn(-30_000L, 30_000L)
+                            val clamped = SubtitleSyncEngine.clampOffsetMs(newOffset)
+                            subtitleSyncOffsetMs = clamped
+                            liveSubtitleSyncOffsetMs.set(clamped)
                             persistCurrentVideoMemory()
+                            showCenterToast("Subtitle Sync: ${SubtitleSyncEngine.formatSyncOffset(clamped)}")
+                            lastInteractionTick++
+                        },
+                        onOpenFloatingSyncBar = {
+                            activeDrawer = PlayerDrawerType.NONE
+                            isControlsVisible = false
+                            showSpeedBar = false
+                            showSubtitleSyncBar = true
                             lastInteractionTick++
                         },
                         onAdjustSubtitleSpeed = { newSpeed ->
@@ -4225,7 +4745,7 @@ fun VideoPlayerScreen(
                         onBassBoostChange = { strength ->
                             bassBoostStrength = strength
                             runCatching {
-                                audioFxBundle.second?.setStrength((strength * 1000f).toInt().toShort())
+                                audioFxBundle.bassBoost?.setStrength((strength * 1000f).toInt().toShort())
                             }
                         },
                         onClose = {
@@ -4251,7 +4771,9 @@ fun VideoPlayerScreen(
                             val modes = PlayerScaleMode.entries
                             val nextMode = modes[(modes.indexOf(scaleMode) + 1) % modes.size]
                             scaleMode = nextMode
+                            isZoomOrPanGestureActive = false
                             zoomScale = 1.0f
+                            panOffset = Offset.Zero
                             playerHudPrefs.edit()
                                 .putString("savedGlobalAspectRatio", nextMode.name)
                                 .apply()
@@ -4299,6 +4821,15 @@ fun VideoPlayerScreen(
                         onOpenDisplayInPlayback = {
                             activeDrawer = PlayerDrawerType.NONE
                             showDisplayInPlaybackDialog = true
+                            lastInteractionTick++
+                        },
+                        onOpenGesturesGuide = {
+                            activeDrawer = PlayerDrawerType.NONE
+                            wasPlayingBeforeGesturesGuide = exoPlayer.isPlaying
+                            if (exoPlayer.isPlaying) {
+                                exoPlayer.pause()
+                            }
+                            showGesturesGuide = true
                             lastInteractionTick++
                         }
                     )
@@ -4412,6 +4943,19 @@ fun VideoPlayerScreen(
                 showDisplayInPlaybackDialog = false
             },
             onDismiss = { showDisplayInPlaybackDialog = false }
+        )
+    }
+
+    if (showGesturesGuide) {
+        GesturesGuideSheet(
+            onDismiss = {
+                showGesturesGuide = false
+                if (wasPlayingBeforeGesturesGuide) {
+                    exoPlayer.play()
+                }
+                wasPlayingBeforeGesturesGuide = false
+                lastInteractionTick++
+            }
         )
     }
 
@@ -4672,7 +5216,7 @@ private fun VerticalEdgeSliderPill(
         verticalArrangement = Arrangement.SpaceBetween,
         modifier = modifier
             .width(48.dp)
-            .height(186.dp)
+            .height(160.dp)
             .onGloballyPositioned { coords ->
                 pillTopInRootY = coords.positionInParent().y
                 pillHeightPx = coords.size.height.toFloat()
@@ -4871,8 +5415,14 @@ private fun PlaybackFullscreenStatusOverlay(
 }
 
 @Composable
-private fun CenterSeekOrStatusPill(banner: CenterBannerState) {
+private fun CenterSeekOrStatusPill(
+    banner: CenterBannerState,
+    scrubThumbnailBitmap: ImageBitmap? = null,
+    isPortraitThumbnail: Boolean = false
+) {
     val pillShape = RoundedCornerShape(16.dp)
+    val horizontalPad = if (banner is CenterBannerState.Scrub) 12.dp else 20.dp
+    val verticalPad = if (banner is CenterBannerState.Scrub) 10.dp else 11.dp
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
@@ -4883,9 +5433,9 @@ private fun CenterSeekOrStatusPill(banner: CenterBannerState) {
                 spotColor = Color.Black.copy(alpha = 0.65f)
             )
             .clip(pillShape)
-            .background(Color(0xFF0F172A).copy(alpha = 0.72f))
+            .background(Color(0xFF0F172A).copy(alpha = 0.78f))
             .border(1.dp, Color.White.copy(alpha = 0.25f), pillShape)
-            .padding(horizontal = 20.dp, vertical = 11.dp)
+            .padding(horizontal = horizontalPad, vertical = verticalPad)
             .testTag("center_feedback_toast_pill")
     ) {
         when (banner) {
@@ -4894,12 +5444,20 @@ private fun CenterSeekOrStatusPill(banner: CenterBannerState) {
                 val targetFormatted = formatDurationMillis(banner.targetTimeMs)
                 val deltaFormatted = formatDurationMillis(abs(banner.deltaMs))
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    SeekThumbnailFrameBox(
+                        previewBitmap = scrubThumbnailBitmap,
+                        isPortrait = isPortraitThumbnail
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
                     if (!banner.chapterTitle.isNullOrBlank()) {
                         Text(
                             text = banner.chapterTitle,
                             color = PlayerSeekPeriwinkle,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 168.dp)
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                     }
@@ -4910,13 +5468,13 @@ private fun CenterSeekOrStatusPill(banner: CenterBannerState) {
                         Text(
                             text = targetFormatted,
                             color = Color.White,
-                            fontSize = 20.sp,
+                            fontSize = 18.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
                             text = "[$sign$deltaFormatted]",
                             color = PlayerSeekPeriwinkle,
-                            fontSize = 15.sp,
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -4940,6 +5498,127 @@ private fun CenterSeekOrStatusPill(banner: CenterBannerState) {
                 )
             }
         }
+    }
+}
+
+private fun clampZoomPanOffset(
+    offset: Offset,
+    scale: Float,
+    viewportWidth: Float,
+    viewportHeight: Float
+): Offset {
+    if (scale <= 1.0f || viewportWidth <= 0f || viewportHeight <= 0f) return Offset.Zero
+    val maxPanX = (viewportWidth * (scale - 1f)) / 2f
+    val maxPanY = (viewportHeight * (scale - 1f)) / 2f
+    return Offset(
+        x = offset.x.coerceIn(-maxPanX, maxPanX),
+        y = offset.y.coerceIn(-maxPanY, maxPanY)
+    )
+}
+
+@Composable
+private fun ZoomViewportMiniMap(
+    zoomScale: Float,
+    panOffset: Offset,
+    viewportSize: IntSize,
+    modifier: Modifier = Modifier
+) {
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val miniMapShape = RoundedCornerShape(10.dp)
+    val scaleLabel = remember(zoomScale) {
+        String.format(Locale.US, "%.1fx", zoomScale)
+    }
+
+    Box(
+        modifier = modifier
+            .size(width = 84.dp, height = 48.dp)
+            .clip(miniMapShape)
+            .background(Color.Black.copy(alpha = 0.55f))
+            .border(1.dp, Color.White.copy(alpha = 0.30f), miniMapShape)
+            .testTag("zoom_viewport_minimap")
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val s = zoomScale.coerceAtLeast(1f)
+            val vw = viewportSize.width.toFloat().coerceAtLeast(1f)
+            val vh = viewportSize.height.toFloat().coerceAtLeast(1f)
+            val normW = (1f / s).coerceIn(0f, 1f)
+            val normH = (1f / s).coerceIn(0f, 1f)
+            val maxLeft = (1f - normW).coerceIn(0f, 1f)
+            val maxTop = (1f - normH).coerceIn(0f, 1f)
+            val normLeft = ((vw * (s - 1f) / 2f - panOffset.x) / (vw * s)).coerceIn(0f, maxLeft)
+            val normTop = ((vh * (s - 1f) / 2f - panOffset.y) / (vh * s)).coerceIn(0f, maxTop)
+
+            val rectLeft = (normLeft * size.width).coerceIn(0f, size.width)
+            val rectTop = (normTop * size.height).coerceIn(0f, size.height)
+            val maxAllowedW = (size.width - rectLeft).coerceAtLeast(0f)
+            val maxAllowedH = (size.height - rectTop).coerceAtLeast(0f)
+            val rectW = (normW * size.width).coerceIn(0f, maxAllowedW)
+            val rectH = (normH * size.height).coerceIn(0f, maxAllowedH)
+            val innerCorner = 3.dp.toPx()
+
+            drawRoundRect(
+                color = primaryColor.copy(alpha = 0.25f),
+                topLeft = Offset(rectLeft, rectTop),
+                size = Size(rectW, rectH),
+                cornerRadius = CornerRadius(innerCorner, innerCorner)
+            )
+            drawRoundRect(
+                color = primaryColor,
+                topLeft = Offset(rectLeft, rectTop),
+                size = Size(rectW, rectH),
+                cornerRadius = CornerRadius(innerCorner, innerCorner),
+                style = Stroke(width = 1.5.dp.toPx())
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(3.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(Color.Black.copy(alpha = 0.65f))
+                .padding(horizontal = 4.dp, vertical = 1.dp)
+        ) {
+            Text(
+                text = scaleLabel,
+                color = Color.White,
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.Bold,
+                lineHeight = 10.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun ResetZoomLiquidPill(
+    onResetZoom: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = modifier
+            .clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.55f))
+            .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+            .clickable(onClick = onResetZoom)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .testTag("reset_zoom_pill")
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.ZoomOutMap,
+            contentDescription = "Reset Zoom",
+            tint = Color.White,
+            modifier = Modifier.size(14.dp)
+        )
+        Text(
+            text = "Reset Zoom",
+            color = Color.White,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
+        )
     }
 }
 
@@ -5616,7 +6295,8 @@ private fun parseExoTracks(tracks: Tracks): Pair<List<AudioTrackUiModel>, List<S
                         trackIndex = trackIdx,
                         label = label,
                         isExternal = fmt.id?.startsWith("ext") == true || label.startsWith("External"),
-                        isSelected = group.isTrackSelected(trackIdx)
+                        isSelected = group.isTrackSelected(trackIdx),
+                        formatId = fmt.id
                     )
                 )
             }
@@ -5725,3 +6405,107 @@ private suspend fun sampleTopRegionLuminance(playerView: PlayerView): Float? {
         }
     }
 }
+
+private data class PlayerAudioFxBundle(
+    val equalizer: Equalizer?,
+    val bassBoost: BassBoost?,
+    val loudnessEnhancer: LoudnessEnhancer?,
+    val dynamicsProcessing: Any?
+)
+
+@RequiresApi(Build.VERSION_CODES.P)
+private fun createNightModeDynamicsProcessing(audioSessionId: Int): DynamicsProcessing? {
+    return runCatching {
+        val config = DynamicsProcessing.Config.Builder(
+            DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+            2,
+            false,
+            0,
+            true,
+            3,
+            true,
+            4,
+            true
+        ).build()
+
+        val mbc = DynamicsProcessing.Mbc(true, true, 3).apply {
+            // Tame low-end booms/explosions
+            setBand(
+                0,
+                DynamicsProcessing.MbcBand(
+                    true,
+                    250f,
+                    12f,
+                    180f,
+                    4.0f,
+                    -18f,
+                    6f,
+                    -90f,
+                    1.0f,
+                    0f,
+                    2.5f
+                )
+            )
+            // Lift quiet dialogue in the vocal midrange while softly compressing peaks
+            setBand(
+                1,
+                DynamicsProcessing.MbcBand(
+                    true,
+                    4000f,
+                    15f,
+                    180f,
+                    4.0f,
+                    -18f,
+                    6f,
+                    -90f,
+                    1.0f,
+                    0f,
+                    5.0f
+                )
+            )
+            // Smooth sharp upper transients
+            setBand(
+                2,
+                DynamicsProcessing.MbcBand(
+                    true,
+                    20000f,
+                    12f,
+                    160f,
+                    4.0f,
+                    -18f,
+                    6f,
+                    -90f,
+                    1.0f,
+                    0f,
+                    4.0f
+                )
+            )
+        }
+
+        val postEq = DynamicsProcessing.Eq(true, true, 4).apply {
+            setBand(0, DynamicsProcessing.EqBand(true, 250f, -1.5f))
+            setBand(1, DynamicsProcessing.EqBand(true, 1000f, 2.0f))
+            setBand(2, DynamicsProcessing.EqBand(true, 4000f, 4.5f))
+            setBand(3, DynamicsProcessing.EqBand(true, 20000f, 0.5f))
+        }
+
+        val limiter = DynamicsProcessing.Limiter(
+            true,
+            true,
+            0,
+            1f,
+            60f,
+            4.0f,
+            -2.0f,
+            0f
+        )
+
+        DynamicsProcessing(0, audioSessionId, config).apply {
+            setMbcAllChannelsTo(mbc)
+            setPostEqAllChannelsTo(postEq)
+            setLimiterAllChannelsTo(limiter)
+            enabled = false
+        }
+    }.getOrNull()
+}
+

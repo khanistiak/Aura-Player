@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.PlayCircleOutline
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -78,6 +79,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import com.istiak.auraplayer.ui.components.PremiumPastelIconBadge
+import com.istiak.auraplayer.ui.components.PremiumSettingSwitch
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
 import com.istiak.auraplayer.ui.components.recordFrostedBackdrop
 import com.istiak.auraplayer.ui.components.rememberScrollAwareGlassLayout
@@ -109,6 +115,7 @@ fun PlayerSettingsScreen(
     onUpdateAutoSkipIntro: (Boolean) -> Unit = {},
     onUpdateAutoSkipOutro: (Boolean) -> Unit = {},
     onUpdateBrightnessMemoryMode: (BrightnessMemoryMode) -> Unit = {},
+    onUpdateConfirmBeforeLeaving: (Boolean) -> Unit = {},
     onBack: () -> Unit
 ) {
     BackHandler { onBack() }
@@ -285,8 +292,18 @@ fun PlayerSettingsScreen(
                                 .putBoolean("rememberPlaybackSpeed", enabled)
                                 .apply()
                         },
-                        showDivider = false,
+                        showDivider = true,
                         testTag = "switch_remember_playback_speed"
+                    )
+
+                    PsSwitchRow(
+                        icon = Icons.Filled.WarningAmber,
+                        title = "Confirm before leaving playback",
+                        subtitle = "Ask for confirmation before exiting the video player",
+                        checked = settings.confirmBeforeLeavingPlayback,
+                        onCheckedChange = onUpdateConfirmBeforeLeaving,
+                        showDivider = false,
+                        testTag = "switch_confirm_before_leaving"
                     )
                 }
             }
@@ -673,23 +690,7 @@ private fun PsFrostedSection(
 
 @Composable
 private fun PsIconBadge(icon: ImageVector) {
-    val isDark = LocalExtendedPalette.current.isDark
-    val primary = MaterialTheme.colorScheme.primary
-    val containerBg = if (isDark) primary.copy(alpha = 0.18f) else MaterialTheme.colorScheme.primaryContainer
-    Box(
-        modifier = Modifier
-            .size(32.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(containerBg),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = primary,
-            modifier = Modifier.size(18.dp)
-        )
-    }
+    PremiumPastelIconBadge(icon = icon)
 }
 
 @Composable
@@ -959,18 +960,25 @@ private fun PsSwitchRow(
 ) {
     val palette = LocalExtendedPalette.current
     val isDark = palette.isDark
-    val primary = MaterialTheme.colorScheme.primary
-    val onPrimary = MaterialTheme.colorScheme.onPrimary
     val dividerColor = if (isDark) Color.White.copy(alpha = 0.08f) else palette.outlineBorder.copy(alpha = 0.72f)
+    val rowShape = RoundedCornerShape(14.dp)
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 2.dp)
                 .heightIn(min = 56.dp)
-                .clickable { onCheckedChange(!checked) }
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .clip(rowShape)
+                .background(Color.Transparent, rowShape)
+                .toggleable(
+                    value = checked,
+                    enabled = true,
+                    role = Role.Switch,
+                    onValueChange = onCheckedChange
+                )
+                .padding(horizontal = 10.dp, vertical = 8.dp)
                 .testTag(testTag)
         ) {
             PsIconBadge(icon = icon)
@@ -996,21 +1004,10 @@ private fun PsSwitchRow(
                     lineHeight = 16.sp
                 )
             }
-            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-                Switch(
-                    checked = checked,
-                    onCheckedChange = onCheckedChange,
-                    modifier = Modifier.scale(0.86f),
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = onPrimary,
-                        checkedTrackColor = primary,
-                        checkedBorderColor = Color.Transparent,
-                        uncheckedThumbColor = Color.White,
-                        uncheckedTrackColor = if (isDark) Color(0xFF334155) else Color(0xFFCBD5E1),
-                        uncheckedBorderColor = Color.Transparent
-                    )
-                )
-            }
+            PremiumSettingSwitch(
+                checked = checked,
+                onCheckedChange = null
+            )
         }
         if (showDivider) {
             HorizontalDivider(
@@ -1021,3 +1018,4 @@ private fun PsSwitchRow(
         }
     }
 }
+

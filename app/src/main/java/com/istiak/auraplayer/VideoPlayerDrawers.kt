@@ -55,7 +55,10 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
@@ -103,6 +106,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
+import com.istiak.auraplayer.ui.components.PremiumSettingSwitch
 import com.istiak.auraplayer.ui.theme.DangerRed
 import com.istiak.auraplayer.ui.theme.PlayerHudGlassBorder
 import com.istiak.auraplayer.ui.theme.PlayerSeekPeriwinkle
@@ -149,7 +153,8 @@ data class SubtitleTrackUiModel(
     val trackIndex: Int,
     val label: String,
     val isExternal: Boolean,
-    val isSelected: Boolean
+    val isSelected: Boolean,
+    val formatId: String? = null
 )
 
 enum class EqPreset(val label: String, val bandsDb: List<Float>) {
@@ -415,6 +420,8 @@ fun AudioTrackDrawerContent(
     stereoMode: StereoMode = StereoMode.STEREO,
     selectedAudioGroupIdx: Int = -1,
     selectedAudioTrackIdx: Int = -1,
+    isNightModeEnabled: Boolean = false,
+    onToggleNightMode: (Boolean) -> Unit = {},
     onSelectTrack: (AudioTrackUiModel) -> Unit,
     onSelectDefaultAudio: () -> Unit = {},
     onDisableAudio: () -> Unit,
@@ -556,6 +563,70 @@ fun AudioTrackDrawerContent(
                     style = TextStyle(shadow = MxTextDropShadow)
                 )
             }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Night Mode (Dialogue Booster & Dynamic Range Normalizer) Toggle Row
+            val primary = MaterialTheme.colorScheme.primary
+            val nightCardShape = RoundedCornerShape(14.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(nightCardShape)
+                    .background(
+                        if (isNightModeEnabled) primary.copy(alpha = 0.08f)
+                        else Color.White.copy(alpha = 0.05f)
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = if (isNightModeEnabled) primary.copy(alpha = 0.34f)
+                        else Color.White.copy(alpha = 0.14f),
+                        shape = nightCardShape
+                    )
+                    .clickable { onToggleNightMode(!isNightModeEnabled) }
+                    .padding(horizontal = 10.dp, vertical = 9.dp)
+                    .testTag("audio_drawer_night_mode_row")
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(primary.copy(alpha = 0.15f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Bedtime,
+                        contentDescription = null,
+                        tint = primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Night Mode",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = TextStyle(shadow = MxTextDropShadow)
+                    )
+                    Text(
+                        text = "Boost quiet dialogue & soften loud explosions",
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                PremiumSettingSwitch(
+                    checked = isNightModeEnabled,
+                    onCheckedChange = onToggleNightMode,
+                    modifier = Modifier.testTag("audio_drawer_night_mode_switch")
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(6.dp))
@@ -625,7 +696,7 @@ fun AudioTrackDrawerContent(
  *   - Track selector list (embedded & external `.srt`/`.ass`/`.vtt` tracks + `Disable` option)
  *   - `Open` (file picker to load external `.srt`, `.ass`, `.ssa`, `.vtt` subtitle files)
  *   - `Online subtitles` search option
- *   - `Synchronization` stepper row (`-`, `0.0s`, `+` in steps of `±0.1s`)
+ *   - `Synchronization` stepper row (`-`, `0.0s`, `+` in steps of `±0.5s` / `±500ms`) + quick live sync bar
  *   - `Speed` stepper row (`-`, `100.0%`, `+` in steps of `±0.5%`)
  *   - `Panel` -> `Customization` row that transitions to Level 2
  * - **Level 2 — `← Subtitles Customization` Sub-Panel (`SubtitlesCustomizationSubPanel`)**
@@ -642,6 +713,7 @@ fun SubtitleDrawerContent(
     onOpenExternalSubtitle: () -> Unit,
     onSearchOnlineSubtitles: () -> Unit = {},
     onAdjustSubtitleSyncMs: (Long) -> Unit,
+    onOpenFloatingSyncBar: () -> Unit = {},
     onAdjustSubtitleSpeed: (Float) -> Unit,
     onUpdateStyleConfig: (SubtitleStyleConfig) -> Unit,
     onResetStyleConfig: () -> Unit = { onUpdateStyleConfig(SubtitleStyleConfig.Default) },
@@ -771,17 +843,44 @@ fun SubtitleDrawerContent(
             )
         }
 
-        val subSyncSec = subtitleSyncOffsetMs / 1000.0
+        val formattedSyncValue = SubtitleSyncEngine.formatSyncOffset(subtitleSyncOffsetMs)
         MxInlineStepperRow(
             label = "Synchronization",
-            valueText = String.format(Locale.US, "%.1fs", subSyncSec),
-            onDecrement = { onAdjustSubtitleSyncMs(subtitleSyncOffsetMs - 100L) },
-            onIncrement = { onAdjustSubtitleSyncMs(subtitleSyncOffsetMs + 100L) },
+            valueText = formattedSyncValue,
+            onDecrement = {
+                onAdjustSubtitleSyncMs(SubtitleSyncEngine.stepOffsetMs(subtitleSyncOffsetMs, -1))
+            },
+            onIncrement = {
+                onAdjustSubtitleSyncMs(SubtitleSyncEngine.stepOffsetMs(subtitleSyncOffsetMs, +1))
+            },
             onReset = { onAdjustSubtitleSyncMs(0L) },
             decrementTag = "subtitle_sync_minus",
             incrementTag = "subtitle_sync_plus",
             badgeTag = "subtitle_sync_value"
         )
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onOpenFloatingSyncBar)
+                .padding(vertical = 7.dp, horizontal = 4.dp)
+                .testTag("drawer_open_subtitle_sync_bar")
+        ) {
+            Text(
+                text = "Live sync bar (±500ms)",
+                color = MxSoftBlueAccent,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = "Adjust on video",
+                color = Color.White.copy(alpha = 0.65f),
+                fontSize = 11.5.sp
+            )
+        }
 
         val subSpeedPercent = subtitleSpeed * 100f
         MxInlineStepperRow(
@@ -993,7 +1092,8 @@ fun MoreOptionsDrawerContent(
     onDeleteVideo: () -> Unit,
     onOpenSettings: () -> Unit,
     onClose: () -> Unit,
-    onOpenDisplayInPlayback: () -> Unit = {}
+    onOpenDisplayInPlayback: () -> Unit = {},
+    onOpenGesturesGuide: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -1120,6 +1220,63 @@ fun MoreOptionsDrawerContent(
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = "Remaining time, clock, battery, etc.",
+                            color = Color.White.copy(alpha = 0.68f),
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.65f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.White.copy(alpha = 0.08f))
+                    .border(
+                        width = 1.dp,
+                        color = Color.White.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    .clickable(onClick = onOpenGesturesGuide)
+                    .padding(horizontal = 14.dp, vertical = 11.dp)
+                    .testTag("more_options_gestures_guide_row")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.TouchApp,
+                        contentDescription = "Gestures & Shortcuts",
+                        tint = PlayerSeekPeriwinkle,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Gestures & Shortcuts",
+                            color = Color.White,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Swipe controls, speed hold & quick tools",
                             color = Color.White.copy(alpha = 0.68f),
                             fontSize = 11.5.sp,
                             maxLines = 1,
@@ -1580,6 +1737,143 @@ fun FloatingPlaybackSpeedBar(
             Icon(
                 imageVector = Icons.Filled.Close,
                 contentDescription = "Close Speed Bar",
+                tint = Color.White.copy(alpha = 0.88f)
+            )
+        }
+    }
+}
+
+/**
+ * Compact Translucent Floating Subtitle Synchronization Bar (`±500ms` steps):
+ * Lets users watch the video & subtitle cues unobstructed while stepping subtitle timing
+ * earlier (`-0.5s`) or later (`+0.5s`), resetting to `0.0s`, or dismissing cleanly.
+ */
+@Composable
+fun FloatingSubtitleSyncBar(
+    offsetMs: Long,
+    onStepOffsetMs: (Int) -> Unit,
+    onResetOffset: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val formattedSeconds = SubtitleSyncEngine.formatSyncOffset(offsetMs)
+    val formattedMillis = SubtitleSyncEngine.formatSyncOffsetMillisBadge(offsetMs)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = modifier
+            .zIndex(20f)
+            .widthIn(max = 460.dp)
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .shadow(elevation = 16.dp, shape = RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(20.dp))
+            .background(Color(0xFF0F172A).copy(alpha = 0.90f))
+            .border(1.dp, PlayerHudGlassBorder, RoundedCornerShape(20.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .testTag("floating_subtitle_sync_bar")
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Subtitles,
+            contentDescription = "Subtitle Sync",
+            tint = MxSoftBlueAccent,
+            modifier = Modifier.size(18.dp)
+        )
+
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .heightIn(min = 38.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.White.copy(alpha = 0.12f))
+                .border(0.8.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(12.dp))
+                .clickable { onStepOffsetMs(-1) }
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+                .testTag("floating_sync_minus_500ms")
+        ) {
+            Text(
+                text = "-0.5s",
+                color = Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onResetOffset)
+                .padding(vertical = 2.dp)
+                .testTag("floating_sync_value_text")
+        ) {
+            Text(
+                text = formattedSeconds,
+                color = if (offsetMs == 0L) Color.White else MxSoftBlueAccent,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                maxLines = 1
+            )
+            Text(
+                text = if (offsetMs == 0L) "In sync (±500ms)" else formattedMillis,
+                color = Color.White.copy(alpha = 0.68f),
+                fontSize = 10.5.sp,
+                textAlign = TextAlign.Center,
+                maxLines = 1
+            )
+        }
+
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .heightIn(min = 38.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.White.copy(alpha = 0.12f))
+                .border(0.8.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(12.dp))
+                .clickable { onStepOffsetMs(+1) }
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+                .testTag("floating_sync_plus_500ms")
+        ) {
+            Text(
+                text = "+0.5s",
+                color = Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        }
+
+        IconButton(
+            onClick = onResetOffset,
+            modifier = Modifier
+                .size(38.dp)
+                .testTag("floating_sync_reset")
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Refresh,
+                contentDescription = "Reset Subtitle Sync",
+                tint = Color.White.copy(alpha = 0.88f)
+            )
+        }
+
+        IconButton(
+            onClick = onClose,
+            modifier = Modifier
+                .size(38.dp)
+                .testTag("floating_sync_close")
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = "Close Subtitle Sync Bar",
                 tint = Color.White.copy(alpha = 0.88f)
             )
         }

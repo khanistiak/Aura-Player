@@ -109,6 +109,12 @@ fun HomeScreen(
     onSelectQuickFilter: (LibraryQuickFilter) -> Unit = {},
     playlistsCount: Int = 1,
     onOpenPlaylistsBrowser: () -> Unit = {},
+    onResumeContinueWatching: (VideoItem) -> Unit = { vid -> onPlayVideo(vid, videos) },
+    onDismissContinueWatching: (VideoItem) -> Unit = {},
+    onToggleGroupSeries: (Boolean) -> Unit = {},
+    onOpenNetworkStream: () -> Unit = {},
+    onOpenWifiTransfer: () -> Unit = {},
+    onPlayEpisodeWithResume: (VideoItem, List<VideoItem>, Boolean) -> Unit = { vid, list, _ -> onPlayVideo(vid, list) },
     modifier: Modifier = Modifier
 ) {
     val palette = LocalExtendedPalette.current
@@ -127,6 +133,13 @@ fun HomeScreen(
         settings.viewMode == LibraryViewMode.FOLDER &&
         selectedFlatFolderPath != null
     val isDrilledDown = isDrilledInTree || isDrilledInFlatFolder
+    val continueWatchingItems = remember(selectedTab, videos, playbackProgress) {
+        if (selectedTab == MainNavTab.HOME) {
+            playbackProgress.continueWatchingItems(videos = videos, maxCount = 5)
+        } else {
+            emptyList()
+        }
+    }
 
     val currentViewVideos = remember(
         selectedTab,
@@ -201,6 +214,10 @@ fun HomeScreen(
                     onOpenSortDialog = onOpenSortSheet,
                     onOpenSettings = onOpenSettings,
                     onMarkAllAsSeen = onMarkAllAsSeen,
+                    groupSeriesEnabled = settings.groupSeriesEnabled,
+                    onToggleGroupSeries = onToggleGroupSeries,
+                    onOpenNetworkStream = onOpenNetworkStream,
+                    onOpenWifiTransfer = onOpenWifiTransfer,
                     selectedQuickFilter = selectedQuickFilter,
                     onSelectQuickFilter = onSelectQuickFilter,
                     showFullNames = settings.showFullNames,
@@ -237,6 +254,10 @@ fun HomeScreen(
                     onOpenSortDialog = onOpenSortSheet,
                     onOpenSettings = onOpenSettings,
                     onMarkAllAsSeen = onMarkAllAsSeen,
+                    groupSeriesEnabled = settings.groupSeriesEnabled,
+                    onToggleGroupSeries = onToggleGroupSeries,
+                    onOpenNetworkStream = onOpenNetworkStream,
+                    onOpenWifiTransfer = onOpenWifiTransfer,
                     selectedQuickFilter = selectedQuickFilter,
                     onSelectQuickFilter = onSelectQuickFilter,
                     showFullNames = settings.showFullNames,
@@ -273,6 +294,10 @@ fun HomeScreen(
                     onOpenSortDialog = onOpenSortSheet,
                     onOpenSettings = onOpenSettings,
                     onMarkAllAsSeen = onMarkAllAsSeen,
+                    groupSeriesEnabled = settings.groupSeriesEnabled,
+                    onToggleGroupSeries = onToggleGroupSeries,
+                    onOpenNetworkStream = onOpenNetworkStream,
+                    onOpenWifiTransfer = onOpenWifiTransfer,
                     selectedQuickFilter = selectedQuickFilter,
                     onSelectQuickFilter = onSelectQuickFilter,
                     showFullNames = settings.showFullNames,
@@ -331,6 +356,13 @@ fun HomeScreen(
                     mountedStorageVolumes = mountedStorageVolumes,
                     selectedStorageVolumeId = selectedStorageVolumeId,
                     onSelectStorageVolume = onSelectStorageVolume,
+                    continueWatchingItems = continueWatchingItems,
+                    onResumeContinueWatching = { item -> onResumeContinueWatching(item.video) },
+                    onDismissContinueWatching = { item -> onDismissContinueWatching(item.video) },
+                    onToggleGroupSeries = onToggleGroupSeries,
+                    onOpenNetworkStream = onOpenNetworkStream,
+                    onOpenWifiTransfer = onOpenWifiTransfer,
+                    onPlayEpisodeWithResume = onPlayEpisodeWithResume,
                     bottomContentPadding = bottomContentPadding,
                     modifier = Modifier.fillMaxSize()
                 )

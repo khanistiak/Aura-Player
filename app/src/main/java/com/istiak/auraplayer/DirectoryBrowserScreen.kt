@@ -70,6 +70,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -176,6 +177,13 @@ fun DirectoryBrowserScreen(
     mountedStorageVolumes: List<StorageVolumeOption> = emptyList(),
     selectedStorageVolumeId: String = PRIMARY_STORAGE_VOLUME_ID,
     onSelectStorageVolume: (String) -> Unit = {},
+    continueWatchingItems: List<ContinueWatchingItem> = emptyList(),
+    onResumeContinueWatching: (ContinueWatchingItem) -> Unit = {},
+    onDismissContinueWatching: (ContinueWatchingItem) -> Unit = {},
+    onToggleGroupSeries: (Boolean) -> Unit = {},
+    onOpenNetworkStream: () -> Unit = {},
+    onOpenWifiTransfer: () -> Unit = {},
+    onPlayEpisodeWithResume: (VideoItem, List<VideoItem>, Boolean) -> Unit = { vid, list, _ -> onPlayVideo(vid, list) },
     bottomContentPadding: Dp = 124.dp,
     modifier: Modifier = Modifier
 ) {
@@ -348,6 +356,75 @@ fun DirectoryBrowserScreen(
         DirectoryTreeBuilder.getNodeAtPath(filteredTreeRoot, currentTreePath)
     }
 
+    var activeSeriesKey by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val groupedLibraryResult = remember(
+        filteredLibraryVideos,
+        settings.groupSeriesEnabled,
+        playbackProgress,
+        settings.playbackPositionsMs,
+        settings.markedSeenVideoIds
+    ) {
+        buildGroupedLibraryEntries(
+            videos = filteredLibraryVideos,
+            groupingEnabled = settings.groupSeriesEnabled,
+            playbackProgress = playbackProgress,
+            settings = settings
+        )
+    }
+
+    val groupedFlatFolderResult = remember(
+        activeFlatFolder,
+        settings.groupSeriesEnabled,
+        playbackProgress,
+        settings.playbackPositionsMs,
+        settings.markedSeenVideoIds
+    ) {
+        activeFlatFolder?.let { folder ->
+            buildGroupedLibraryEntries(
+                videos = folder.videos,
+                groupingEnabled = settings.groupSeriesEnabled,
+                playbackProgress = playbackProgress,
+                settings = settings
+            )
+        }
+    }
+
+    val groupedTreeVideosResult = remember(
+        currentNode.directVideos,
+        settings.groupSeriesEnabled,
+        playbackProgress,
+        settings.playbackPositionsMs,
+        settings.markedSeenVideoIds
+    ) {
+        buildGroupedLibraryEntries(
+            videos = currentNode.directVideos,
+            groupingEnabled = settings.groupSeriesEnabled,
+            playbackProgress = playbackProgress,
+            settings = settings
+        )
+    }
+
+    val activeSeriesGroup = remember(
+        activeSeriesKey,
+        isLibraryMode,
+        isFolderMode,
+        groupedLibraryResult,
+        groupedFlatFolderResult,
+        groupedTreeVideosResult
+    ) {
+        val key = activeSeriesKey ?: return@remember null
+        val entries = when {
+            isLibraryMode -> groupedLibraryResult.entries
+            isFolderMode -> groupedFlatFolderResult?.entries.orEmpty()
+            else -> groupedTreeVideosResult.entries
+        }
+        entries
+            .filterIsInstance<LibraryDisplayEntry.Series>()
+            .firstOrNull { it.group.seriesKey == key }
+            ?.group
+    }
+
     val measuredHeaderTopDp = scrollLayout.measuredHeaderHeightDp
     val listContentPadding = scrollLayout.contentPadding
 
@@ -435,8 +512,15 @@ fun DirectoryBrowserScreen(
                         selectedIds = selectedIds,
                         isMultiSelectMode = isMultiSelectMode,
                         onToggleVideoSelection = onToggleVideoSelection,
+                        onToggleFolderSelection = onToggleFolderSelection,
                         onPlayVideo = onPlayVideo,
-                        onOpenVideoMenu = onOpenVideoMenu
+                        onOpenVideoMenu = onOpenVideoMenu,
+                        groupedLibraryResult = groupedLibraryResult,
+                        onToggleGroupSeries = onToggleGroupSeries,
+                        onOpenSeries = { series -> activeSeriesKey = series.seriesKey },
+                        continueWatchingItems = if (selectedTab == MainNavTab.HOME) continueWatchingItems else emptyList(),
+                        onResumeContinueWatching = onResumeContinueWatching,
+                        onDismissContinueWatching = onDismissContinueWatching
                     )
                 }
 
@@ -458,6 +542,21 @@ fun DirectoryBrowserScreen(
                                     )
                                     .testTag("flat_folder_videos_grid")
                             ) {
+                                val flatResult = groupedFlatFolderResult ?: GroupedLibraryResult(emptyList(), 0)
+                                if (flatResult.detectedSeriesCount > 0) {
+                                    item(
+                                        span = { GridItemSpan(maxLineSpan) },
+                                        key = "flat_folder_group_series_toggle",
+                                        contentType = "group_series_toggle"
+                                    ) {
+                                        GroupSeriesToggleChipRow(
+                                            groupSeriesEnabled = settings.groupSeriesEnabled,
+                                            detectedSeriesCount = flatResult.detectedSeriesCount,
+                                            onToggleGroupSeries = onToggleGroupSeries,
+                                            inGridContainer = true
+                                        )
+                                    }
+                                }
                                 if (activeFlatFolder.videos.isEmpty() && isFilterActive) {
                                     item(
                                         span = { GridItemSpan(maxLineSpan) },
@@ -468,36 +567,68 @@ fun DirectoryBrowserScreen(
                                     }
                                 }
                                 items(
-                                    items = activeFlatFolder.videos,
-                                    key = { it.id },
-                                    contentType = { "video_item" }
-                                ) { video ->
-                                    val isSelected = video.id in selectedIds
-                                    val onPlayCallback = remember(video, activeFlatFolder.videos, isMultiSelectMode, onToggleVideoSelection, onPlayVideo) {
-                                        {
-                                            if (isMultiSelectMode) onToggleVideoSelection(video)
-                                            else onPlayVideo(video, activeFlatFolder.videos)
+                                    items = flatResult.entries,
+                                    key = { it.stableKey },
+                                    contentType = { entry ->
+                                        when (entry) {
+                                            is LibraryDisplayEntry.Series -> "series_item"
+                                            is LibraryDisplayEntry.StandaloneVideo -> "video_item"
                                         }
                                     }
-                                    val onLongPressCallback = remember(video, onToggleVideoSelection) {
-                                        { onToggleVideoSelection(video) }
-                                    }
-                                    val onMenuCallback = remember(video, isMultiSelectMode, onToggleVideoSelection, onOpenVideoMenu) {
-                                        {
-                                            if (isMultiSelectMode) onToggleVideoSelection(video)
-                                            else onOpenVideoMenu(video)
+                                ) { entry ->
+                                    when (entry) {
+                                        is LibraryDisplayEntry.Series -> {
+                                            val series = entry.group
+                                            val isSeriesSelected = series.episodes.isNotEmpty() &&
+                                                series.episodes.all { it.video.id in selectedIds }
+                                            val onOpenCallback = remember(series, isMultiSelectMode, onToggleFolderSelection) {
+                                                {
+                                                    if (isMultiSelectMode) onToggleFolderSelection(series.orderedPlaylist)
+                                                    else activeSeriesKey = series.seriesKey
+                                                }
+                                            }
+                                            val onLongPressCallback = remember(series, onToggleFolderSelection) {
+                                                { onToggleFolderSelection(series.orderedPlaylist) }
+                                            }
+                                            SeriesGroupGridCard(
+                                                series = series,
+                                                settings = settings,
+                                                imageLoader = imageLoader,
+                                                isSelected = isSeriesSelected,
+                                                onOpenSeries = onOpenCallback,
+                                                onLongPress = onLongPressCallback
+                                            )
+                                        }
+                                        is LibraryDisplayEntry.StandaloneVideo -> {
+                                            val video = entry.video
+                                            val isSelected = video.id in selectedIds
+                                            val onPlayCallback = remember(video, activeFlatFolder.videos, isMultiSelectMode, onToggleVideoSelection, onPlayVideo) {
+                                                {
+                                                    if (isMultiSelectMode) onToggleVideoSelection(video)
+                                                    else onPlayVideo(video, activeFlatFolder.videos)
+                                                }
+                                            }
+                                            val onLongPressCallback = remember(video, onToggleVideoSelection) {
+                                                { onToggleVideoSelection(video) }
+                                            }
+                                            val onMenuCallback = remember(video, isMultiSelectMode, onToggleVideoSelection, onOpenVideoMenu) {
+                                                {
+                                                    if (isMultiSelectMode) onToggleVideoSelection(video)
+                                                    else onOpenVideoMenu(video)
+                                                }
+                                            }
+                                            DirectoryVideoGridCard(
+                                                video = video,
+                                                settings = settings,
+                                                imageLoader = imageLoader,
+                                                playbackProgress = playbackProgress,
+                                                isSelected = isSelected,
+                                                onPlay = onPlayCallback,
+                                                onLongPress = onLongPressCallback,
+                                                onOpenMenu = onMenuCallback
+                                            )
                                         }
                                     }
-                                    DirectoryVideoGridCard(
-                                        video = video,
-                                        settings = settings,
-                                        imageLoader = imageLoader,
-                                        playbackProgress = playbackProgress,
-                                        isSelected = isSelected,
-                                        onPlay = onPlayCallback,
-                                        onLongPress = onLongPressCallback,
-                                        onOpenMenu = onMenuCallback
-                                    )
                                 }
                             }
                         } else {
@@ -514,6 +645,20 @@ fun DirectoryBrowserScreen(
                                     )
                                     .testTag("flat_folder_videos_list")
                             ) {
+                                val flatResult = groupedFlatFolderResult ?: GroupedLibraryResult(emptyList(), 0)
+                                if (flatResult.detectedSeriesCount > 0) {
+                                    item(
+                                        key = "flat_folder_group_series_toggle",
+                                        contentType = "group_series_toggle"
+                                    ) {
+                                        GroupSeriesToggleChipRow(
+                                            groupSeriesEnabled = settings.groupSeriesEnabled,
+                                            detectedSeriesCount = flatResult.detectedSeriesCount,
+                                            onToggleGroupSeries = onToggleGroupSeries,
+                                            inGridContainer = false
+                                        )
+                                    }
+                                }
                                 if (activeFlatFolder.videos.isEmpty() && isFilterActive) {
                                     item(
                                         key = "empty_filter_flat_list",
@@ -523,36 +668,68 @@ fun DirectoryBrowserScreen(
                                     }
                                 }
                                 items(
-                                    items = activeFlatFolder.videos,
-                                    key = { it.id },
-                                    contentType = { "video_item" }
-                                ) { video ->
-                                    val isSelected = video.id in selectedIds
-                                    val onPlayCallback = remember(video, activeFlatFolder.videos, isMultiSelectMode, onToggleVideoSelection, onPlayVideo) {
-                                        {
-                                            if (isMultiSelectMode) onToggleVideoSelection(video)
-                                            else onPlayVideo(video, activeFlatFolder.videos)
+                                    items = flatResult.entries,
+                                    key = { it.stableKey },
+                                    contentType = { entry ->
+                                        when (entry) {
+                                            is LibraryDisplayEntry.Series -> "series_item"
+                                            is LibraryDisplayEntry.StandaloneVideo -> "video_item"
                                         }
                                     }
-                                    val onLongPressCallback = remember(video, onToggleVideoSelection) {
-                                        { onToggleVideoSelection(video) }
-                                    }
-                                    val onActionSheetCallback = remember(video, isMultiSelectMode, onToggleVideoSelection, onOpenVideoMenu) {
-                                        {
-                                            if (isMultiSelectMode) onToggleVideoSelection(video)
-                                            else onOpenVideoMenu(video)
+                                ) { entry ->
+                                    when (entry) {
+                                        is LibraryDisplayEntry.Series -> {
+                                            val series = entry.group
+                                            val isSeriesSelected = series.episodes.isNotEmpty() &&
+                                                series.episodes.all { it.video.id in selectedIds }
+                                            val onOpenCallback = remember(series, isMultiSelectMode, onToggleFolderSelection) {
+                                                {
+                                                    if (isMultiSelectMode) onToggleFolderSelection(series.orderedPlaylist)
+                                                    else activeSeriesKey = series.seriesKey
+                                                }
+                                            }
+                                            val onLongPressCallback = remember(series, onToggleFolderSelection) {
+                                                { onToggleFolderSelection(series.orderedPlaylist) }
+                                            }
+                                            SeriesGroupCard(
+                                                series = series,
+                                                settings = settings,
+                                                imageLoader = imageLoader,
+                                                isSelected = isSeriesSelected,
+                                                onOpenSeries = onOpenCallback,
+                                                onLongPress = onLongPressCallback
+                                            )
+                                        }
+                                        is LibraryDisplayEntry.StandaloneVideo -> {
+                                            val video = entry.video
+                                            val isSelected = video.id in selectedIds
+                                            val onPlayCallback = remember(video, activeFlatFolder.videos, isMultiSelectMode, onToggleVideoSelection, onPlayVideo) {
+                                                {
+                                                    if (isMultiSelectMode) onToggleVideoSelection(video)
+                                                    else onPlayVideo(video, activeFlatFolder.videos)
+                                                }
+                                            }
+                                            val onLongPressCallback = remember(video, onToggleVideoSelection) {
+                                                { onToggleVideoSelection(video) }
+                                            }
+                                            val onActionSheetCallback = remember(video, isMultiSelectMode, onToggleVideoSelection, onOpenVideoMenu) {
+                                                {
+                                                    if (isMultiSelectMode) onToggleVideoSelection(video)
+                                                    else onOpenVideoMenu(video)
+                                                }
+                                            }
+                                            VideoItemCard(
+                                                video = video,
+                                                settings = settings,
+                                                imageLoader = imageLoader,
+                                                playbackProgress = playbackProgress,
+                                                isSelected = isSelected,
+                                                onPlay = onPlayCallback,
+                                                onLongPress = onLongPressCallback,
+                                                onOpenActionSheet = onActionSheetCallback
+                                            )
                                         }
                                     }
-                                    VideoItemCard(
-                                        video = video,
-                                        settings = settings,
-                                        imageLoader = imageLoader,
-                                        playbackProgress = playbackProgress,
-                                        isSelected = isSelected,
-                                        onPlay = onPlayCallback,
-                                        onLongPress = onLongPressCallback,
-                                        onOpenActionSheet = onActionSheetCallback
-                                    )
                                 }
                             }
                         }
@@ -572,6 +749,22 @@ fun DirectoryBrowserScreen(
                                 )
                                 .testTag("folders_grid")
                         ) {
+                            if (continueWatchingItems.isNotEmpty() && !isFilterActive) {
+                                item(
+                                    span = { GridItemSpan(maxLineSpan) },
+                                    key = "continue_watching_strip",
+                                    contentType = "continue_watching_strip"
+                                ) {
+                                    ContinueWatchingStrip(
+                                        items = continueWatchingItems,
+                                        settings = settings,
+                                        imageLoader = imageLoader,
+                                        onResumeVideo = onResumeContinueWatching,
+                                        onDismissItem = onDismissContinueWatching,
+                                        inGridContainer = true
+                                    )
+                                }
+                            }
                             if (filteredFlatFolders.isEmpty() && isFilterActive) {
                                 item(
                                     span = { GridItemSpan(maxLineSpan) },
@@ -628,6 +821,21 @@ fun DirectoryBrowserScreen(
                                 )
                                 .testTag("folders_list")
                         ) {
+                            if (continueWatchingItems.isNotEmpty() && !isFilterActive) {
+                                item(
+                                    key = "continue_watching_strip",
+                                    contentType = "continue_watching_strip"
+                                ) {
+                                    ContinueWatchingStrip(
+                                        items = continueWatchingItems,
+                                        settings = settings,
+                                        imageLoader = imageLoader,
+                                        onResumeVideo = onResumeContinueWatching,
+                                        onDismissItem = onDismissContinueWatching,
+                                        inGridContainer = false
+                                    )
+                                }
+                            }
                             if (filteredFlatFolders.isEmpty() && isFilterActive) {
                                 item(
                                     key = "empty_filter_folder_list",
@@ -687,6 +895,23 @@ fun DirectoryBrowserScreen(
                                 )
                                 .testTag(if (isAtRoot) "tree_root_grid" else "tree_directory_grid")
                         ) {
+                            if (isAtRoot && continueWatchingItems.isNotEmpty() && !isFilterActive) {
+                                item(
+                                    span = { GridItemSpan(maxLineSpan) },
+                                    key = "continue_watching_strip",
+                                    contentType = "continue_watching_strip"
+                                ) {
+                                    ContinueWatchingStrip(
+                                        items = continueWatchingItems,
+                                        settings = settings,
+                                        imageLoader = imageLoader,
+                                        onResumeVideo = onResumeContinueWatching,
+                                        onDismissItem = onDismissContinueWatching,
+                                        inGridContainer = true
+                                    )
+                                }
+                            }
+
                             if (isAtRoot && mountedStorageVolumes.size > 1) {
                                 item(
                                     span = { GridItemSpan(maxLineSpan) },
@@ -765,37 +990,84 @@ fun DirectoryBrowserScreen(
                                 }
                             }
 
+                            if (directVideos.isNotEmpty() && groupedTreeVideosResult.detectedSeriesCount > 0) {
+                                item(
+                                    span = { GridItemSpan(maxLineSpan) },
+                                    key = "tree_group_series_toggle",
+                                    contentType = "group_series_toggle"
+                                ) {
+                                    GroupSeriesToggleChipRow(
+                                        groupSeriesEnabled = settings.groupSeriesEnabled,
+                                        detectedSeriesCount = groupedTreeVideosResult.detectedSeriesCount,
+                                        onToggleGroupSeries = onToggleGroupSeries,
+                                        inGridContainer = true
+                                    )
+                                }
+                            }
+
                             items(
-                                items = directVideos,
-                                key = { it.id },
-                                contentType = { "video_item" }
-                            ) { video ->
-                                val isSelected = video.id in selectedIds
-                                val onPlayCallback = remember(video, directVideos, isMultiSelectMode, onToggleVideoSelection, onPlayVideo) {
-                                    {
-                                        if (isMultiSelectMode) onToggleVideoSelection(video)
-                                        else onPlayVideo(video, directVideos)
+                                items = groupedTreeVideosResult.entries,
+                                key = { it.stableKey },
+                                contentType = { entry ->
+                                    when (entry) {
+                                        is LibraryDisplayEntry.Series -> "series_item"
+                                        is LibraryDisplayEntry.StandaloneVideo -> "video_item"
                                     }
                                 }
-                                val onLongPressCallback = remember(video, onToggleVideoSelection) {
-                                    { onToggleVideoSelection(video) }
-                                }
-                                val onMenuCallback = remember(video, isMultiSelectMode, onToggleVideoSelection, onOpenVideoMenu) {
-                                    {
-                                        if (isMultiSelectMode) onToggleVideoSelection(video)
-                                        else onOpenVideoMenu(video)
+                            ) { entry ->
+                                when (entry) {
+                                    is LibraryDisplayEntry.Series -> {
+                                        val series = entry.group
+                                        val isSeriesSelected = series.episodes.isNotEmpty() &&
+                                            series.episodes.all { it.video.id in selectedIds }
+                                        val onOpenCallback = remember(series, isMultiSelectMode, onToggleFolderSelection) {
+                                            {
+                                                if (isMultiSelectMode) onToggleFolderSelection(series.orderedPlaylist)
+                                                else activeSeriesKey = series.seriesKey
+                                            }
+                                        }
+                                        val onLongPressCallback = remember(series, onToggleFolderSelection) {
+                                            { onToggleFolderSelection(series.orderedPlaylist) }
+                                        }
+                                        SeriesGroupGridCard(
+                                            series = series,
+                                            settings = settings,
+                                            imageLoader = imageLoader,
+                                            isSelected = isSeriesSelected,
+                                            onOpenSeries = onOpenCallback,
+                                            onLongPress = onLongPressCallback
+                                        )
+                                    }
+                                    is LibraryDisplayEntry.StandaloneVideo -> {
+                                        val video = entry.video
+                                        val isSelected = video.id in selectedIds
+                                        val onPlayCallback = remember(video, directVideos, isMultiSelectMode, onToggleVideoSelection, onPlayVideo) {
+                                            {
+                                                if (isMultiSelectMode) onToggleVideoSelection(video)
+                                                else onPlayVideo(video, directVideos)
+                                            }
+                                        }
+                                        val onLongPressCallback = remember(video, onToggleVideoSelection) {
+                                            { onToggleVideoSelection(video) }
+                                        }
+                                        val onMenuCallback = remember(video, isMultiSelectMode, onToggleVideoSelection, onOpenVideoMenu) {
+                                            {
+                                                if (isMultiSelectMode) onToggleVideoSelection(video)
+                                                else onOpenVideoMenu(video)
+                                            }
+                                        }
+                                        DirectoryVideoGridCard(
+                                            video = video,
+                                            settings = settings,
+                                            imageLoader = imageLoader,
+                                            playbackProgress = playbackProgress,
+                                            isSelected = isSelected,
+                                            onPlay = onPlayCallback,
+                                            onLongPress = onLongPressCallback,
+                                            onOpenMenu = onMenuCallback
+                                        )
                                     }
                                 }
-                                DirectoryVideoGridCard(
-                                    video = video,
-                                    settings = settings,
-                                    imageLoader = imageLoader,
-                                    playbackProgress = playbackProgress,
-                                    isSelected = isSelected,
-                                    onPlay = onPlayCallback,
-                                    onLongPress = onLongPressCallback,
-                                    onOpenMenu = onMenuCallback
-                                )
                             }
                         }
                     } else {
@@ -812,6 +1084,22 @@ fun DirectoryBrowserScreen(
                                 )
                                 .testTag(if (isAtRoot) "tree_root_list" else "tree_directory_list")
                         ) {
+                            if (isAtRoot && continueWatchingItems.isNotEmpty() && !isFilterActive) {
+                                item(
+                                    key = "continue_watching_strip",
+                                    contentType = "continue_watching_strip"
+                                ) {
+                                    ContinueWatchingStrip(
+                                        items = continueWatchingItems,
+                                        settings = settings,
+                                        imageLoader = imageLoader,
+                                        onResumeVideo = onResumeContinueWatching,
+                                        onDismissItem = onDismissContinueWatching,
+                                        inGridContainer = false
+                                    )
+                                }
+                            }
+
                             if (isAtRoot && mountedStorageVolumes.size > 1) {
                                 item(
                                     key = "storage_volume_switcher",
@@ -892,37 +1180,82 @@ fun DirectoryBrowserScreen(
                                         )
                                     }
                                 }
+                                if (groupedTreeVideosResult.detectedSeriesCount > 0) {
+                                    item(
+                                        key = "tree_group_series_toggle",
+                                        contentType = "group_series_toggle"
+                                    ) {
+                                        GroupSeriesToggleChipRow(
+                                            groupSeriesEnabled = settings.groupSeriesEnabled,
+                                            detectedSeriesCount = groupedTreeVideosResult.detectedSeriesCount,
+                                            onToggleGroupSeries = onToggleGroupSeries,
+                                            inGridContainer = false
+                                        )
+                                    }
+                                }
                                 items(
-                                    items = directVideos,
-                                    key = { it.id },
-                                    contentType = { "video_item" }
-                                ) { video ->
-                                    val isSelected = video.id in selectedIds
-                                    val onPlayCallback = remember(video, directVideos, isMultiSelectMode, onToggleVideoSelection, onPlayVideo) {
-                                        {
-                                            if (isMultiSelectMode) onToggleVideoSelection(video)
-                                            else onPlayVideo(video, directVideos)
+                                    items = groupedTreeVideosResult.entries,
+                                    key = { it.stableKey },
+                                    contentType = { entry ->
+                                        when (entry) {
+                                            is LibraryDisplayEntry.Series -> "series_item"
+                                            is LibraryDisplayEntry.StandaloneVideo -> "video_item"
                                         }
                                     }
-                                    val onLongPressCallback = remember(video, onToggleVideoSelection) {
-                                        { onToggleVideoSelection(video) }
-                                    }
-                                    val onActionSheetCallback = remember(video, isMultiSelectMode, onToggleVideoSelection, onOpenVideoMenu) {
-                                        {
-                                            if (isMultiSelectMode) onToggleVideoSelection(video)
-                                            else onOpenVideoMenu(video)
+                                ) { entry ->
+                                    when (entry) {
+                                        is LibraryDisplayEntry.Series -> {
+                                            val series = entry.group
+                                            val isSeriesSelected = series.episodes.isNotEmpty() &&
+                                                series.episodes.all { it.video.id in selectedIds }
+                                            val onOpenCallback = remember(series, isMultiSelectMode, onToggleFolderSelection) {
+                                                {
+                                                    if (isMultiSelectMode) onToggleFolderSelection(series.orderedPlaylist)
+                                                    else activeSeriesKey = series.seriesKey
+                                                }
+                                            }
+                                            val onLongPressCallback = remember(series, onToggleFolderSelection) {
+                                                { onToggleFolderSelection(series.orderedPlaylist) }
+                                            }
+                                            SeriesGroupCard(
+                                                series = series,
+                                                settings = settings,
+                                                imageLoader = imageLoader,
+                                                isSelected = isSeriesSelected,
+                                                onOpenSeries = onOpenCallback,
+                                                onLongPress = onLongPressCallback
+                                            )
+                                        }
+                                        is LibraryDisplayEntry.StandaloneVideo -> {
+                                            val video = entry.video
+                                            val isSelected = video.id in selectedIds
+                                            val onPlayCallback = remember(video, directVideos, isMultiSelectMode, onToggleVideoSelection, onPlayVideo) {
+                                                {
+                                                    if (isMultiSelectMode) onToggleVideoSelection(video)
+                                                    else onPlayVideo(video, directVideos)
+                                                }
+                                            }
+                                            val onLongPressCallback = remember(video, onToggleVideoSelection) {
+                                                { onToggleVideoSelection(video) }
+                                            }
+                                            val onActionSheetCallback = remember(video, isMultiSelectMode, onToggleVideoSelection, onOpenVideoMenu) {
+                                                {
+                                                    if (isMultiSelectMode) onToggleVideoSelection(video)
+                                                    else onOpenVideoMenu(video)
+                                                }
+                                            }
+                                            VideoItemCard(
+                                                video = video,
+                                                settings = settings,
+                                                imageLoader = imageLoader,
+                                                playbackProgress = playbackProgress,
+                                                isSelected = isSelected,
+                                                onPlay = onPlayCallback,
+                                                onLongPress = onLongPressCallback,
+                                                onOpenActionSheet = onActionSheetCallback
+                                            )
                                         }
                                     }
-                                    VideoItemCard(
-                                        video = video,
-                                        settings = settings,
-                                        imageLoader = imageLoader,
-                                        playbackProgress = playbackProgress,
-                                        isSelected = isSelected,
-                                        onPlay = onPlayCallback,
-                                        onLongPress = onLongPressCallback,
-                                        onOpenActionSheet = onActionSheetCallback
-                                    )
                                 }
                             }
                         }
@@ -983,12 +1316,33 @@ fun DirectoryBrowserScreen(
                     onOpenSortDialog = onOpenSortSheet,
                     onOpenSettings = onOpenSettings,
                     onMarkAllAsSeen = onMarkAllAsSeen,
+                    groupSeriesEnabled = settings.groupSeriesEnabled,
+                    onToggleGroupSeries = onToggleGroupSeries,
+                    onOpenNetworkStream = onOpenNetworkStream,
+                    onOpenWifiTransfer = onOpenWifiTransfer,
                     selectedQuickFilter = selectedQuickFilter,
                     onSelectQuickFilter = onSelectQuickFilter,
                     showFullNames = settings.showFullNames,
                     modifier = Modifier.fillMaxWidth()
                 )
             }
+        }
+
+        if (activeSeriesGroup != null) {
+            SeriesEpisodesSheet(
+                series = activeSeriesGroup,
+                settings = settings,
+                playbackProgress = playbackProgress,
+                imageLoader = imageLoader,
+                onDismiss = { activeSeriesKey = null },
+                onResumeEpisode = { video, playlist, forceResume ->
+                    activeSeriesKey = null
+                    onPlayEpisodeWithResume(video, playlist, forceResume)
+                },
+                onOpenVideoMenu = { video ->
+                    onOpenVideoMenu(video)
+                }
+            )
         }
     }
 }

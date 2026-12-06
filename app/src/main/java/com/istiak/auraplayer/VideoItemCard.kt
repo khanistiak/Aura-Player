@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -111,21 +112,24 @@ fun DirectoryVideoRow(
         else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
     } else Color.Transparent
 
-    val legacyPosMs = settings.playbackPositionsMs[video.id] ?: 0L
-    val savedPosMs = playbackProgress.savedPositionMsFor(video, legacyPosMs)
-    val watchProgressFraction = playbackProgress.watchProgressFractionFor(video, legacyPosMs)
+    val watchState = remember(video, playbackProgress, settings.playbackPositionsMs, settings.markedSeenVideoIds) {
+        computeVideoWatchState(video, playbackProgress, settings)
+    }
+    val savedPosMs = watchState.savedPositionMs
     val isLastPlayed = playbackProgress.isLastPlayed(video) ||
         (!settings.lastPlayedVideoUri.isNullOrBlank() && settings.lastPlayedVideoUri == video.uri.toString())
     val hasStarted = playbackProgress.hasStarted(video) || savedPosMs > 0L
-    val isUnwatched = !hasStarted && video.isConsideredNew(
-        watchedVideoIds = settings.watchedVideoIds,
-        seenBaselineEpochSec = settings.seenBaselineEpochSec,
-        showNewLabel = settings.showNewVideoLabel,
-        newLabelDaysThreshold = settings.newVideoLabelDaysThreshold
-    )
+    val isUnwatched = watchState.status == VideoWatchStatus.UNWATCHED &&
+        !hasStarted &&
+        video.isConsideredNew(
+            watchedVideoIds = settings.watchedVideoIds,
+            seenBaselineEpochSec = settings.seenBaselineEpochSec,
+            showNewLabel = settings.showNewVideoLabel,
+            newLabelDaysThreshold = settings.newVideoLabelDaysThreshold
+        )
     val titleColor = if (isLastPlayed) primaryAccent else palette.primaryText
     val showProgressOverlay = DisplayField.PROGRESS_BAR in settings.enabledFields &&
-        watchProgressFraction > 0.01f
+        watchState.status == VideoWatchStatus.IN_PROGRESS
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -236,6 +240,14 @@ fun DirectoryVideoRow(
                     )
                 }
 
+                ThumbnailTopRightWatchBadge(
+                    videoId = video.id,
+                    watchState = watchState,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                )
+
                 if (isSelected) {
                     Box(
                         modifier = Modifier
@@ -269,7 +281,7 @@ fun DirectoryVideoRow(
 
                 if (showProgressOverlay) {
                     ThumbnailProgressBarOverlay(
-                        progressFraction = watchProgressFraction,
+                        progressFraction = watchState.safeRatio,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .testTag("video_progress_bar_${video.id}")
@@ -362,21 +374,24 @@ fun DirectoryVideoGridCard(
         else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
     } else Color.Transparent
 
-    val legacyPosMs = settings.playbackPositionsMs[video.id] ?: 0L
-    val savedPosMs = playbackProgress.savedPositionMsFor(video, legacyPosMs)
-    val watchProgressFraction = playbackProgress.watchProgressFractionFor(video, legacyPosMs)
+    val watchState = remember(video, playbackProgress, settings.playbackPositionsMs, settings.markedSeenVideoIds) {
+        computeVideoWatchState(video, playbackProgress, settings)
+    }
+    val savedPosMs = watchState.savedPositionMs
     val isLastPlayed = playbackProgress.isLastPlayed(video) ||
         (!settings.lastPlayedVideoUri.isNullOrBlank() && settings.lastPlayedVideoUri == video.uri.toString())
     val hasStarted = playbackProgress.hasStarted(video) || savedPosMs > 0L
-    val isUnwatched = !hasStarted && video.isConsideredNew(
-        watchedVideoIds = settings.watchedVideoIds,
-        seenBaselineEpochSec = settings.seenBaselineEpochSec,
-        showNewLabel = settings.showNewVideoLabel,
-        newLabelDaysThreshold = settings.newVideoLabelDaysThreshold
-    )
+    val isUnwatched = watchState.status == VideoWatchStatus.UNWATCHED &&
+        !hasStarted &&
+        video.isConsideredNew(
+            watchedVideoIds = settings.watchedVideoIds,
+            seenBaselineEpochSec = settings.seenBaselineEpochSec,
+            showNewLabel = settings.showNewVideoLabel,
+            newLabelDaysThreshold = settings.newVideoLabelDaysThreshold
+        )
     val titleColor = if (isLastPlayed) primaryAccent else palette.primaryText
     val showProgressOverlay = DisplayField.PROGRESS_BAR in settings.enabledFields &&
-        watchProgressFraction > 0.01f
+        watchState.status == VideoWatchStatus.IN_PROGRESS
 
     Column(
         modifier = Modifier
@@ -485,6 +500,13 @@ fun DirectoryVideoGridCard(
                             .padding(6.dp)
                     )
                 }
+                ThumbnailTopRightWatchBadge(
+                    videoId = video.id,
+                    watchState = watchState,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                )
                 if (isSelected) {
                     Box(
                         modifier = Modifier
@@ -516,7 +538,7 @@ fun DirectoryVideoGridCard(
                 }
                 if (showProgressOverlay) {
                     ThumbnailProgressBarOverlay(
-                        progressFraction = watchProgressFraction,
+                        progressFraction = watchState.safeRatio,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .testTag("video_grid_progress_bar_${video.id}")
@@ -585,6 +607,80 @@ fun ThumbnailProgressBarOverlay(
                 .fillMaxHeight()
                 .fillMaxWidth(clamped)
                 .background(fillBrush)
+        )
+    }
+}
+
+@Composable
+fun ThumbnailTopRightWatchBadge(
+    videoId: Long,
+    watchState: VideoWatchState,
+    modifier: Modifier = Modifier
+) {
+    when (watchState.status) {
+        VideoWatchStatus.COMPLETED -> {
+            WatchedCapsuleBadge(
+                modifier = modifier.testTag("video_watched_badge_$videoId")
+            )
+        }
+        VideoWatchStatus.IN_PROGRESS -> {
+            RemainingTimeCapsuleBadge(
+                remainingMs = watchState.remainingMs,
+                modifier = modifier.testTag("video_remaining_badge_$videoId")
+            )
+        }
+        VideoWatchStatus.UNWATCHED -> Unit
+    }
+}
+
+@Composable
+fun WatchedCapsuleBadge(modifier: Modifier = Modifier) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(20.dp)
+            .clip(CircleShape)
+            .background(Color(0xFF16A34A))
+            .border(
+                width = 1.dp,
+                color = Color.White.copy(alpha = 0.90f),
+                shape = CircleShape
+            )
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Check,
+            contentDescription = "Watched",
+            tint = Color.White,
+            modifier = Modifier.size(13.dp)
+        )
+    }
+}
+
+@Composable
+fun RemainingTimeCapsuleBadge(
+    remainingMs: Long,
+    modifier: Modifier = Modifier
+) {
+    val label = remember(remainingMs) { "-${formatDurationMillis(remainingMs)}" }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.50f))
+            .border(
+                width = 0.8.dp,
+                color = Color.White.copy(alpha = 0.26f),
+                shape = CircleShape
+            )
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

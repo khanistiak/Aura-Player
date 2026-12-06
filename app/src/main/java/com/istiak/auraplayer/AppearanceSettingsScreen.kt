@@ -79,6 +79,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import com.istiak.auraplayer.ui.components.PremiumPastelIconBadge
+import com.istiak.auraplayer.ui.components.PremiumSettingSwitch
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
 import com.istiak.auraplayer.ui.components.recordFrostedBackdrop
 import com.istiak.auraplayer.ui.components.rememberScrollAwareGlassLayout
@@ -719,29 +724,12 @@ private fun AsFrostedSection(
 
 @Composable
 private fun AsIconBadge(icon: ImageVector) {
-    val palette = LocalExtendedPalette.current
-    val isDark = palette.isDark
-    val primary = MaterialTheme.colorScheme.primary
-    val containerBg = if (isDark) primary.copy(alpha = 0.18f) else MaterialTheme.colorScheme.primaryContainer
-    Box(
-        modifier = Modifier
-            .size(34.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(containerBg),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = primary,
-            modifier = Modifier.size(18.dp)
-        )
-    }
+    PremiumPastelIconBadge(icon = icon)
 }
 
 /**
  * Uniform Switch Row: background stays completely transparent regardless of [checked] state
- * (zero ON/OFF ash background shift).
+ * (no active row highlight or border).
  */
 @Composable
 private fun AsUniformSwitchRow(
@@ -753,16 +741,23 @@ private fun AsUniformSwitchRow(
     testTag: String
 ) {
     val palette = LocalExtendedPalette.current
-    val primary = MaterialTheme.colorScheme.primary
-    val onPrimary = MaterialTheme.colorScheme.onPrimary
+    val rowShape = RoundedCornerShape(14.dp)
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
+            .padding(horizontal = 6.dp, vertical = 2.dp)
             .heightIn(min = 60.dp)
-            .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .clip(rowShape)
+            .background(Color.Transparent, rowShape)
+            .toggleable(
+                value = checked,
+                enabled = true,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .padding(horizontal = 10.dp, vertical = 10.dp)
             .testTag(testTag)
     ) {
         AsIconBadge(icon = icon)
@@ -788,15 +783,9 @@ private fun AsUniformSwitchRow(
                 lineHeight = 16.sp
             )
         }
-        Switch(
+        PremiumSettingSwitch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = onPrimary,
-                checkedTrackColor = primary,
-                uncheckedThumbColor = palette.secondaryText,
-                uncheckedTrackColor = palette.neutralChipBg
-            )
+            onCheckedChange = null
         )
     }
 }

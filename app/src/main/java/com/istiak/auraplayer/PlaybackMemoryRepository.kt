@@ -84,6 +84,13 @@ class PlaybackMemoryRepository(private val context: Context) {
         }
     }
 
+    suspend fun clearResumePosition(videoId: Long, videoUri: String) = withContext(Dispatchers.IO) {
+        val existing = getMemory(videoId, videoUri)
+        if (existing != null) {
+            saveMemory(existing.copy(resumePositionMs = 0L))
+        }
+    }
+
     private fun parseJson(
         fallbackId: Long,
         fallbackUri: String,

@@ -85,6 +85,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import com.istiak.auraplayer.ui.components.PremiumPastelIconBadge
+import com.istiak.auraplayer.ui.components.PremiumSettingSwitch
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
 import com.istiak.auraplayer.ui.components.recordFrostedBackdrop
 import com.istiak.auraplayer.ui.components.rememberScrollAwareGlassLayout
@@ -794,10 +799,15 @@ private fun WhitelistPickerDialog(
             horizontalArrangement = Arrangement.SpaceBetween,
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(14.dp))
                 .background(if (isDark) Color.White.copy(alpha = 0.06f) else Color.White.copy(alpha = 0.72f))
-                .clickable { isEnabled = !isEnabled }
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .toggleable(
+                    value = isEnabled,
+                    enabled = true,
+                    role = Role.Switch,
+                    onValueChange = { isEnabled = it }
+                )
+                .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             Text(
                 text = "Enable Whitelist Filter",
@@ -805,10 +815,9 @@ private fun WhitelistPickerDialog(
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold
             )
-            Switch(
+            PremiumSettingSwitch(
                 checked = isEnabled,
-                onCheckedChange = { isEnabled = it },
-                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = FsCobaltActive)
+                onCheckedChange = null
             )
         }
         Spacer(modifier = Modifier.height(10.dp))
@@ -977,21 +986,7 @@ private fun FsDivider() {
 
 @Composable
 private fun FsIconBadge(icon: ImageVector) {
-    val isDark = LocalExtendedPalette.current.isDark
-    Box(
-        modifier = Modifier
-            .size(32.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(if (isDark) FsCobaltActive.copy(alpha = 0.18f) else FsIconBgLight),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (isDark) Color(0xFF60A5FA) else FsCobaltActive,
-            modifier = Modifier.size(18.dp)
-        )
-    }
+    PremiumPastelIconBadge(icon = icon)
 }
 
 @Composable
@@ -1005,16 +1000,24 @@ private fun FsSwitchRow(
     showDivider: Boolean = true
 ) {
     val palette = LocalExtendedPalette.current
-    val isDark = palette.isDark
+    val rowShape = RoundedCornerShape(14.dp)
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 2.dp)
                 .heightIn(min = 54.dp)
-                .clickable { onCheckedChange(!checked) }
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .clip(rowShape)
+                .background(Color.Transparent, rowShape)
+                .toggleable(
+                    value = checked,
+                    enabled = true,
+                    role = Role.Switch,
+                    onValueChange = onCheckedChange
+                )
+                .padding(horizontal = 10.dp, vertical = 8.dp)
                 .testTag(testTag)
         ) {
             FsIconBadge(icon = icon)
@@ -1025,7 +1028,7 @@ private fun FsSwitchRow(
                     color = palette.primaryText,
                     fontSize = 14.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(2.dp))
@@ -1037,21 +1040,10 @@ private fun FsSwitchRow(
                 )
             }
             Spacer(modifier = Modifier.width(8.dp))
-            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-                Switch(
-                    checked = checked,
-                    onCheckedChange = onCheckedChange,
-                    modifier = Modifier.scale(0.86f),
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = FsCobaltActive,
-                        checkedBorderColor = Color.Transparent,
-                        uncheckedThumbColor = Color.White,
-                        uncheckedTrackColor = if (isDark) Color(0xFF334155) else Color(0xFFCBD5E1),
-                        uncheckedBorderColor = Color.Transparent
-                    )
-                )
-            }
+            PremiumSettingSwitch(
+                checked = checked,
+                onCheckedChange = null
+            )
         }
         if (showDivider) {
             FsDivider()

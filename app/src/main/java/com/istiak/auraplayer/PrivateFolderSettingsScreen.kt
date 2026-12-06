@@ -78,6 +78,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import com.istiak.auraplayer.ui.components.PremiumPastelIconBadge
+import com.istiak.auraplayer.ui.components.PremiumSettingSwitch
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
 import com.istiak.auraplayer.ui.components.recordFrostedBackdrop
 import com.istiak.auraplayer.ui.components.rememberScrollAwareGlassLayout
@@ -722,22 +727,7 @@ private fun PfFrostedSection(
 
 @Composable
 private fun PfIconBadge(icon: ImageVector) {
-    val palette = LocalExtendedPalette.current
-    val isDark = palette.isDark
-    Box(
-        modifier = Modifier
-            .size(32.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(if (isDark) PfCobaltActive.copy(alpha = 0.18f) else PfIconBgLight),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (isDark) Color(0xFF60A5FA) else PfCobaltActive,
-            modifier = Modifier.size(18.dp)
-        )
-    }
+    PremiumPastelIconBadge(icon = icon)
 }
 
 @Composable
@@ -753,15 +743,24 @@ private fun PfSwitchRow(
     val palette = LocalExtendedPalette.current
     val isDark = palette.isDark
     val dividerColor = if (isDark) Color.White.copy(alpha = 0.08f) else PfDividerLight
+    val rowShape = RoundedCornerShape(14.dp)
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 2.dp)
                 .heightIn(min = 56.dp)
-                .clickable { onCheckedChange(!checked) }
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .clip(rowShape)
+                .background(Color.Transparent, rowShape)
+                .toggleable(
+                    value = checked,
+                    enabled = true,
+                    role = Role.Switch,
+                    onValueChange = onCheckedChange
+                )
+                .padding(horizontal = 10.dp, vertical = 8.dp)
                 .testTag(testTag)
         ) {
             PfIconBadge(icon = icon)
@@ -772,7 +771,7 @@ private fun PfSwitchRow(
                     color = palette.primaryText,
                     fontSize = 14.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(2.dp))
@@ -784,21 +783,10 @@ private fun PfSwitchRow(
                 )
             }
             Spacer(modifier = Modifier.width(8.dp))
-            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-                Switch(
-                    checked = checked,
-                    onCheckedChange = onCheckedChange,
-                    modifier = Modifier.scale(0.86f),
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = PfCobaltActive,
-                        checkedBorderColor = Color.Transparent,
-                        uncheckedThumbColor = Color.White,
-                        uncheckedTrackColor = if (isDark) Color(0xFF334155) else Color(0xFFCBD5E1),
-                        uncheckedBorderColor = Color.Transparent
-                    )
-                )
-            }
+            PremiumSettingSwitch(
+                checked = checked,
+                onCheckedChange = null
+            )
         }
         if (showDivider) {
             HorizontalDivider(

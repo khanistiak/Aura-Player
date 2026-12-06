@@ -34,6 +34,8 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayCircleOutline
 import androidx.compose.material.icons.filled.Swipe
+import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -59,6 +61,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.istiak.auraplayer.ui.components.PremiumPastelIconBadge
+import com.istiak.auraplayer.ui.components.PremiumSettingSwitch as ComponentPremiumSettingSwitch
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
 import com.istiak.auraplayer.ui.components.recordFrostedBackdrop
 import com.istiak.auraplayer.ui.components.rememberScrollAwareGlassLayout
@@ -68,7 +72,9 @@ import kotlinx.coroutines.launch
 private data class SettingsCategoryEntry(
     val key: String,
     val title: String,
+    val subtitle: String? = null,
     val icon: ImageVector,
+    val iconTint: Color? = null,
     val testTag: String,
     val isLoading: Boolean = false,
     val onClick: () -> Unit
@@ -92,6 +98,7 @@ fun SettingsScreen(
     onOpenPrivateFolderSettings: () -> Unit,
     onOpenCodecDiagnostics: () -> Unit,
     onOpenAbout: () -> Unit,
+    onOpenWhatsNew: () -> Unit = {},
     onBack: () -> Unit,
     onShowCapsuleToast: ((String) -> Unit)? = null
 ) {
@@ -103,9 +110,15 @@ fun SettingsScreen(
     val isDark = palette.isDark
 
     val updateManager = remember(context) { AppUpdateManager(context.applicationContext) }
+    val currentVersion = remember {
+        AppUpdateManager.stripLeadingV(BuildConfig.VERSION_NAME)
+            .ifEmpty { WhatsNewRepository.FALLBACK_VERSION_NAME }
+    }
+    val primary = MaterialTheme.colorScheme.primary
     var isCheckingForUpdates by remember { mutableStateOf(false) }
     var availableUpdate by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
     var localToastEvent by remember { mutableStateOf<VaultToastEvent?>(null) }
+    var showGesturesGuide by remember { mutableStateOf(false) }
 
     fun triggerCapsuleToast(message: String) {
         if (onShowCapsuleToast != null) {
@@ -159,6 +172,15 @@ fun SettingsScreen(
                 icon = Icons.Filled.Swipe,
                 testTag = "settings_category_gestures",
                 onClick = onOpenGestureSettings
+            )
+        )
+        add(
+            SettingsCategoryEntry(
+                key = "gestures_guide",
+                title = "Gestures & Shortcuts Guide",
+                icon = Icons.Filled.TouchApp,
+                testTag = "settings_category_gestures_guide",
+                onClick = { showGesturesGuide = true }
             )
         )
         if (!settings.hideSecureFolderSettings) {
@@ -219,6 +241,17 @@ fun SettingsScreen(
                 }
             )
         )
+        add(
+            SettingsCategoryEntry(
+                key = "whats_new",
+                title = "What's New",
+                subtitle = "See what changed in v$currentVersion",
+                icon = Icons.Rounded.AutoAwesome,
+                iconTint = primary,
+                testTag = "settings_category_whats_new",
+                onClick = onOpenWhatsNew
+            )
+        )
     }
 
     val listState = rememberLazyListState()
@@ -231,7 +264,6 @@ fun SettingsScreen(
         horizontalPadding = 12.dp
     )
 
-    val primary = MaterialTheme.colorScheme.primary
     val cardShape = RoundedCornerShape(20.dp)
     val cardBg = if (isDark) {
         palette.sheetBackground.copy(alpha = 0.84f)
@@ -290,7 +322,9 @@ fun SettingsScreen(
                     categories.forEachIndexed { index, entry ->
                         SettingsCategoryRow(
                             icon = entry.icon,
+                            iconTint = entry.iconTint,
                             title = entry.title,
+                            subtitle = entry.subtitle,
                             isLoading = entry.isLoading,
                             onClick = entry.onClick,
                             testTag = entry.testTag
@@ -357,21 +391,26 @@ fun SettingsScreen(
             }
         )
     }
+
+    if (showGesturesGuide) {
+        GesturesGuideSheet(
+            onDismiss = { showGesturesGuide = false }
+        )
+    }
 }
 
 @Composable
 private fun SettingsCategoryRow(
     icon: ImageVector,
+    iconTint: Color? = null,
     title: String,
+    subtitle: String? = null,
     isLoading: Boolean = false,
     onClick: () -> Unit,
     testTag: String
 ) {
     val palette = LocalExtendedPalette.current
-    val isDark = palette.isDark
     val primary = MaterialTheme.colorScheme.primary
-    val iconContainerBg = primary.copy(alpha = if (isDark) 0.16f else 0.12f)
-    val iconTint = primary
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -382,30 +421,49 @@ private fun SettingsCategoryRow(
             .padding(horizontal = 14.dp, vertical = 12.dp)
             .testTag(testTag)
     ) {
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(iconContainerBg),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = iconTint,
-                modifier = Modifier.size(19.dp)
-            )
+        if (iconTint != null) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(iconTint.copy(alpha = 0.14f))
+                    .border(
+                        width = 1.dp,
+                        color = iconTint.copy(alpha = 0.24f),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        } else {
+            PremiumPastelIconBadge(icon = icon)
         }
         Spacer(modifier = Modifier.width(14.dp))
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyLarge,
-            color = palette.primaryText,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = palette.primaryText,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.secondaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
         Spacer(modifier = Modifier.width(8.dp))
         if (isLoading) {
             CircularProgressIndicator(
@@ -425,3 +483,19 @@ private fun SettingsCategoryRow(
         }
     }
 }
+
+@Composable
+fun PremiumSettingSwitch(
+    checked: Boolean,
+    onCheckedChange: ((Boolean) -> Unit)?,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    ComponentPremiumSettingSwitch(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        modifier = modifier,
+        enabled = enabled
+    )
+}
+

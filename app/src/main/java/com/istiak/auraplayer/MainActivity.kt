@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -32,6 +33,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,6 +48,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -53,21 +56,37 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DriveFileMove
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -88,11 +107,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.fragment.app.FragmentActivity
@@ -113,6 +138,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 enum class ActiveOverlayScreen {
     NONE,
@@ -125,6 +151,7 @@ enum class ActiveOverlayScreen {
     GESTURE_SETTINGS,
     PRIVATE_FOLDER_SETTINGS,
     ABOUT,
+    CHANGELOG,
     CODEC_DIAGNOSTICS,
     MEDIA_INFO
 }
@@ -134,70 +161,150 @@ enum class FolderPickerMode {
     COPY
 }
 
+private data class FileTransferProgressState(
+    val isMove: Boolean,
+    val destinationFolderName: String,
+    val completedCount: Int,
+    val totalCount: Int,
+    val currentFileName: String,
+    val progressFraction: Float
+)
+
 data class IncomingVideoRequest(
     val uris: List<Uri>,
+    val explicitTitle: String? = null,
+    val explicitMimeType: String? = null,
     val requestId: Long = System.nanoTime()
 )
 
-private val HTTP_VIDEO_URL_REGEX = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
+private val PLAYABLE_EXTERNAL_SCHEMES = setOf("content", "file", "http", "https", "rtsp", "rtmp", "udp")
+private val NETWORK_STREAM_SCHEMES = setOf("http", "https", "rtsp", "rtmp", "udp")
+private val HTTP_VIDEO_URL_REGEX = Regex("""(?:https?|rtsp|rtmp|udp)://[^\s<>"']+""", RegexOption.IGNORE_CASE)
+
+private fun isSupportedPlayableUri(uri: Uri?): Boolean {
+    if (uri == null) return false
+    val scheme = uri.scheme?.lowercase() ?: return false
+    return scheme in PLAYABLE_EXTERNAL_SCHEMES
+}
+
+internal fun isValidNetworkStreamUrl(rawUrl: String): Boolean {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return false
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd <= 0) return false
+    val scheme = trimmed.substring(0, schemeEnd).lowercase(Locale.US)
+    if (scheme !in NETWORK_STREAM_SCHEMES) return false
+    val remainder = trimmed.substring(schemeEnd + 3)
+    if (remainder.isBlank()) return false
+    return runCatching { Uri.parse(trimmed) }.getOrNull()?.scheme?.lowercase(Locale.US) == scheme
+}
 
 internal fun extractSharedHttpVideoUri(rawText: String?): Uri? {
     val trimmed = rawText?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     val candidate = HTTP_VIDEO_URL_REGEX.find(trimmed)?.value?.trimEnd('.', ',', ';', ')', ']')
         ?: trimmed.takeIf {
-            (it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)) &&
+            (it.startsWith("http://", ignoreCase = true) ||
+                it.startsWith("https://", ignoreCase = true) ||
+                it.startsWith("rtsp://", ignoreCase = true) ||
+                it.startsWith("rtmp://", ignoreCase = true)) &&
                 Patterns.WEB_URL.matcher(it).matches()
         }
         ?: return null
     return runCatching {
         val parsed = Uri.parse(candidate)
         val scheme = parsed.scheme?.lowercase()
-        if (scheme == "http" || scheme == "https") parsed else null
+        if (scheme in NETWORK_STREAM_SCHEMES) parsed else null
     }.getOrNull()
+}
+
+internal fun extractIncomingVideoTitle(intent: Intent?): String? {
+    if (intent == null) return null
+    val candidates = listOf(
+        runCatching { intent.getStringExtra(Intent.EXTRA_TITLE) }.getOrNull(),
+        runCatching { intent.getStringExtra("title") }.getOrNull(),
+        runCatching { intent.getStringExtra("name") }.getOrNull(),
+        runCatching { intent.getStringExtra(Intent.EXTRA_SUBJECT) }.getOrNull()
+    )
+    return candidates
+        .firstOrNull { !it.isNullOrBlank() }
+        ?.trim()
+        ?.take(200)
 }
 
 internal fun extractIncomingVideoUris(intent: Intent?): List<Uri> {
     if (intent == null) return emptyList()
     val collected = LinkedHashSet<Uri>()
 
+    fun addIfPlayable(uri: Uri?) {
+        if (isSupportedPlayableUri(uri) && uri != null) {
+            collected.add(uri)
+        }
+    }
+
     fun collectClipDataUris() {
-        val clip = intent.clipData ?: return
+        val clip = runCatching { intent.clipData }.getOrNull() ?: return
         for (i in 0 until clip.itemCount) {
-            val item = clip.getItemAt(i) ?: continue
-            item.uri?.let { collected.add(it) }
-                ?: extractSharedHttpVideoUri(item.text?.toString())?.let { collected.add(it) }
+            val item = runCatching { clip.getItemAt(i) }.getOrNull() ?: continue
+            val itemUri = runCatching { item.uri }.getOrNull()
+            if (isSupportedPlayableUri(itemUri)) {
+                addIfPlayable(itemUri)
+            } else {
+                extractSharedHttpVideoUri(runCatching { item.text?.toString() }.getOrNull())
+                    ?.let { addIfPlayable(it) }
+            }
         }
     }
 
     when (intent.action) {
         Intent.ACTION_VIEW -> {
-            intent.data?.let { collected.add(it) }
+            addIfPlayable(intent.data)
+            if (collected.isEmpty()) {
+                addIfPlayable(
+                    runCatching {
+                        IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                    }.getOrNull()
+                )
+            }
             if (collected.isEmpty()) {
                 collectClipDataUris()
+            }
+            if (collected.isEmpty()) {
+                extractSharedHttpVideoUri(
+                    runCatching { intent.getStringExtra(Intent.EXTRA_TEXT) }.getOrNull()
+                )?.let { addIfPlayable(it) }
             }
         }
         Intent.ACTION_SEND -> {
-            IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-                ?.let { collected.add(it) }
+            addIfPlayable(
+                runCatching {
+                    IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                }.getOrNull()
+            )
             if (collected.isEmpty()) {
-                intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
-                    ?.let { collected.add(it) }
+                addIfPlayable(intent.data)
             }
             if (collected.isEmpty()) {
-                extractSharedHttpVideoUri(intent.getStringExtra(Intent.EXTRA_TEXT))
-                    ?.let { collected.add(it) }
+                collectClipDataUris()
             }
+            if (collected.isEmpty()) {
+                extractSharedHttpVideoUri(
+                    runCatching { intent.getStringExtra(Intent.EXTRA_TEXT) }.getOrNull()
+                )?.let { addIfPlayable(it) }
+            }
+        }
+        Intent.ACTION_SEND_MULTIPLE -> {
+            runCatching {
+                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+            }.getOrNull()
+                ?.filterNotNull()
+                ?.forEach { addIfPlayable(it) }
             if (collected.isEmpty()) {
                 collectClipDataUris()
             }
         }
-        Intent.ACTION_SEND_MULTIPLE -> {
-            IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-                ?.filterNotNull()
-                ?.forEach { collected.add(it) }
-            if (collected.isEmpty()) {
-                collectClipDataUris()
-            }
+        else -> {
+            // Fallback for external launchers supplying a direct playable URI without a standard action
+            addIfPlayable(intent.data)
         }
     }
     return collected.toList()
@@ -273,7 +380,11 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             }
-            incomingVideoRequestState.value = IncomingVideoRequest(uris = sharedUris)
+            incomingVideoRequestState.value = IncomingVideoRequest(
+                uris = sharedUris,
+                explicitTitle = extractIncomingVideoTitle(incomingIntent),
+                explicitMimeType = incomingIntent.type?.takeIf { it.isNotBlank() }
+            )
         }
     }
 
@@ -388,7 +499,10 @@ fun AuraPlayerApp(
     val vaultManager = remember(activity) { PrivateVaultManager(activity.applicationContext) }
     val playlistRepository = remember(activity) { PlaylistRepository(activity.applicationContext) }
     val playbackProgressStore = remember(activity) { PlaybackProgressStore(activity.applicationContext) }
+    val playbackMemoryRepository = remember(activity) { PlaybackMemoryRepository(activity.applicationContext) }
+    val streamHistoryRepository = remember(activity) { StreamHistoryRepository(activity.applicationContext) }
     val appUpdateManager = remember(activity) { AppUpdateManager(activity.applicationContext) }
+    val whatsNewRepository = remember(activity) { WhatsNewRepository(activity.applicationContext) }
     val playlists by playlistRepository.playlistsFlow.collectAsState(initial = emptyList())
     val playbackProgress by playbackProgressStore.progressFlow.collectAsState(
         initial = PlaybackProgressSnapshot()
@@ -396,6 +510,8 @@ fun AuraPlayerApp(
     var startupUpdateRelease by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
     var showUpdateBottomSheet by rememberSaveable { mutableStateOf(false) }
     var hasCompletedStartupUpdateCheck by rememberSaveable { mutableStateOf(false) }
+    var showWhatsNewDialog by rememberSaveable { mutableStateOf(false) }
+    var hasCheckedStartupWhatsNew by rememberSaveable { mutableStateOf(false) }
 
     val requiredPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Manifest.permission.READ_MEDIA_VIDEO
@@ -443,6 +559,8 @@ fun AuraPlayerApp(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var selectedQuickFilter by rememberSaveable { mutableStateOf(LibraryQuickFilter.ALL) }
     var showSortOptionsSheet by rememberSaveable { mutableStateOf(false) }
+    var showNetworkStreamDialog by rememberSaveable { mutableStateOf(false) }
+    var showWifiTransferSheet by rememberSaveable { mutableStateOf(false) }
     var overlayScreen by rememberSaveable { mutableStateOf(ActiveOverlayScreen.NONE) }
     var settingsReturnScreen by rememberSaveable { mutableStateOf(ActiveOverlayScreen.NONE) }
     var privateFolderReturnScreen by rememberSaveable { mutableStateOf(ActiveOverlayScreen.SETTINGS) }
@@ -462,6 +580,8 @@ fun AuraPlayerApp(
     // Multi-Select & File Action Dialog State
     var selectedVideoIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var folderPickerMode by remember { mutableStateOf<FolderPickerMode?>(null) }
+    var fileTransferProgress by remember { mutableStateOf<FileTransferProgressState?>(null) }
+    var showFileTransferProgressUi by remember { mutableStateOf(false) }
     var extraCreatedFolders by remember { mutableStateOf<Set<String>>(emptySet()) }
     var multiRenameTargetVideo by remember { mutableStateOf<VideoItem?>(null) }
     var showAddToPlaylistSheet by remember { mutableStateOf(false) }
@@ -521,7 +641,8 @@ fun AuraPlayerApp(
             screen == ActiveOverlayScreen.PLAYER_SETTINGS ||
             screen == ActiveOverlayScreen.GESTURE_SETTINGS ||
             screen == ActiveOverlayScreen.CODEC_DIAGNOSTICS ||
-            screen == ActiveOverlayScreen.ABOUT
+            screen == ActiveOverlayScreen.ABOUT ||
+            screen == ActiveOverlayScreen.CHANGELOG
     }
 
     // Automatically migrate any legacy plaintext Vault PIN and sync encrypted PBKDF2 record with DataStore
@@ -549,13 +670,20 @@ fun AuraPlayerApp(
         val nowSec = System.currentTimeMillis() / 1000L
         val stubs = withContext(Dispatchers.IO) {
             uris.mapIndexed { index, extUri ->
-                var displayName = extUri.lastPathSegment
-                    ?.substringAfterLast('/')
-                    ?.takeIf { it.isNotBlank() }
-                    ?: "Shared Video ${index + 1}.mp4"
+                val scheme = extUri.scheme?.lowercase()
+                val isNetworkUri = scheme in NETWORK_STREAM_SCHEMES
+                val decodedSegment = runCatching {
+                    Uri.decode(extUri.lastPathSegment ?: "")
+                }.getOrDefault(extUri.lastPathSegment ?: "")
+                    .substringAfterLast('/')
+                    .substringBefore('?')
+                    .trim()
+
+                var displayName = decodedSegment.takeIf { it.isNotBlank() }
+                    ?: if (isNetworkUri) "Video Stream" else "Shared Video ${index + 1}.mp4"
                 var fileSize = 0L
 
-                if (extUri.scheme.equals("content", ignoreCase = true)) {
+                if (scheme == "content") {
                     runCatching {
                         activity.contentResolver.query(
                             extUri,
@@ -580,13 +708,35 @@ fun AuraPlayerApp(
                     }
                 }
 
+                // Prefer explicit title extra (Intent.EXTRA_TITLE / "title") when provided by sender app
+                val explicitTitle = request.explicitTitle?.takeIf { it.isNotBlank() && (index == 0 || uris.size == 1) }
+                if (explicitTitle != null) {
+                    displayName = explicitTitle
+                }
+
+                val inferredMimeFromPath = when {
+                    decodedSegment.endsWith(".m3u8", ignoreCase = true) -> "application/x-mpegURL"
+                    decodedSegment.endsWith(".mpd", ignoreCase = true) -> "application/dash+xml"
+                    decodedSegment.endsWith(".mp4", ignoreCase = true) -> "video/mp4"
+                    decodedSegment.endsWith(".mkv", ignoreCase = true) -> "video/x-matroska"
+                    decodedSegment.endsWith(".webm", ignoreCase = true) -> "video/webm"
+                    decodedSegment.endsWith(".ts", ignoreCase = true) -> "video/mp2t"
+                    else -> null
+                }
                 val mimeType = runCatching {
                     activity.contentResolver.getType(extUri)
-                }.getOrNull()?.takeIf { it.isNotBlank() } ?: "video/*"
-                val cleanTitle = displayName.substringBeforeLast('.').ifBlank { displayName }
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: request.explicitMimeType?.takeIf { it.isNotBlank() && !it.equals("text/plain", ignoreCase = true) }
+                    ?: inferredMimeFromPath
+                    ?: "video/*"
+                val cleanTitle = if (explicitTitle != null) {
+                    explicitTitle
+                } else {
+                    displayName.substringBeforeLast('.').ifBlank { displayName }
+                }
 
                 VideoItem(
-                    id = -1L - index.toLong(),
+                    id = -1000L - (request.requestId and 0xFFFFL) - index.toLong(),
                     uri = extUri,
                     title = cleanTitle,
                     displayName = displayName,
@@ -594,7 +744,7 @@ fun AuraPlayerApp(
                     sizeBytes = fileSize,
                     width = 0,
                     height = 0,
-                    folderName = "Shared",
+                    folderName = if (isNetworkUri) "Stream" else "Shared",
                     dateAddedSec = nowSec,
                     mimeType = mimeType
                 )
@@ -602,12 +752,12 @@ fun AuraPlayerApp(
         }
 
         val firstStub = stubs.first()
-        val isHttpStream = firstStub.uri.scheme.equals("http", ignoreCase = true) ||
-            firstStub.uri.scheme.equals("https", ignoreCase = true)
-        val resolvedFirst = if (isHttpStream) {
+        val isNetworkStream = firstStub.uri.scheme?.lowercase() in NETWORK_STREAM_SCHEMES
+        val resolvedFirst = if (isNetworkStream) {
             firstStub
         } else {
-            videoRepository.resolveDimensionsBeforePlayback(firstStub)
+            runCatching { videoRepository.resolveDimensionsBeforePlayback(firstStub) }
+                .getOrDefault(firstStub)
         }
         val playlist = listOf(resolvedFirst) + stubs.drop(1)
 
@@ -628,9 +778,12 @@ fun AuraPlayerApp(
         playlist: List<VideoItem>,
         forceResumeOnStart: Boolean = false
     ) {
-        val needsResolution = video.width <= 0 || video.height <= 0 ||
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-            video.isVaultItem
+        val isNetworkStream = video.uri.scheme?.lowercase() in NETWORK_STREAM_SCHEMES
+        val needsResolution = !isNetworkStream && (
+            video.width <= 0 || video.height <= 0 ||
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                video.isVaultItem
+            )
         if (!needsResolution) {
             activity.requestedOrientation = resolveTargetActivityOrientation(
                 mode = currentSettings.videoOrientationMode,
@@ -658,6 +811,50 @@ fun AuraPlayerApp(
                 activePlayingVideo = resolved
             }
         }
+    }
+
+    fun launchNetworkStream(rawUrl: String) {
+        val trimmedUrl = rawUrl.trim()
+        if (!isValidNetworkStreamUrl(trimmedUrl)) return
+        val parsedUri = runCatching { Uri.parse(trimmedUrl) }.getOrNull() ?: return
+        val savedEntry = streamHistoryRepository.findByUrl(trimmedUrl)
+        streamHistoryRepository.recordPlayed(trimmedUrl)
+        val decodedSegment = runCatching {
+            Uri.decode(parsedUri.lastPathSegment ?: "")
+        }.getOrDefault(parsedUri.lastPathSegment ?: "")
+            .substringAfterLast('/')
+            .substringBefore('?')
+            .trim()
+        val displayName = decodedSegment.takeIf { it.isNotBlank() }
+            ?: parsedUri.host?.takeIf { it.isNotBlank() }
+            ?: "Network Stream"
+        val defaultTitle = StreamHistoryRepository.extractDefaultStreamTitle(trimmedUrl)
+        val cleanTitle = savedEntry?.title?.takeIf { it.isNotBlank() } ?: defaultTitle
+        val inferredMime = when {
+            decodedSegment.endsWith(".m3u8", ignoreCase = true) -> "application/x-mpegURL"
+            decodedSegment.endsWith(".mpd", ignoreCase = true) -> "application/dash+xml"
+            decodedSegment.endsWith(".mp4", ignoreCase = true) -> "video/mp4"
+            decodedSegment.endsWith(".mkv", ignoreCase = true) -> "video/x-matroska"
+            decodedSegment.endsWith(".webm", ignoreCase = true) -> "video/webm"
+            decodedSegment.endsWith(".ts", ignoreCase = true) -> "video/mp2t"
+            else -> "video/*"
+        }
+        val uniqueSuffix = (System.nanoTime() and 0x7FFFFFFFL).coerceAtLeast(1L)
+        val streamItem = VideoItem(
+            id = -20000L - uniqueSuffix,
+            uri = parsedUri,
+            title = cleanTitle,
+            displayName = displayName,
+            durationMs = 0L,
+            sizeBytes = 0L,
+            width = 0,
+            height = 0,
+            folderName = "Stream",
+            dateAddedSec = System.currentTimeMillis() / 1000L,
+            mimeType = inferredMime
+        )
+        showNetworkStreamDialog = false
+        launchPlayer(streamItem, listOf(streamItem), forceResumeOnStart = false)
     }
 
     fun markAllVideosAsSeen() {
@@ -740,6 +937,68 @@ fun AuraPlayerApp(
                 }
                 allVideos = enriched
             }
+        }
+    }
+
+    /**
+     * Lightweight background library reconciliation after a fast zero-copy move/copy:
+     * preserves optimistically moved items if MediaScanner is still indexing the new path so
+     * opening the destination folder immediately never flickers or appears stale.
+     */
+    fun syncLibraryAfterFileTransfer(
+        optimisticMovesByOriginalId: Map<Long, VideoItem> = emptyMap(),
+        movedOldPaths: Set<String> = emptySet()
+    ) {
+        coroutineScope.launch {
+            val showHiddenEffective = effectiveShowHiddenForCurrentView()
+            val scanned = videoRepository.scanDeviceVideos(
+                sortField = settings.sortField,
+                sortAscending = settings.sortAscending,
+                searchQuery = searchQuery,
+                showHiddenFolders = showHiddenEffective,
+                cachedDurationsMs = settings.cachedDurationsMs,
+                scanDotFolders = settings.scanDotFolders,
+                recognizeNoMedia = settings.recognizeNoMedia,
+                markerFiles = settings.markerFiles,
+                minVideoDurationSec = settings.minVideoDurationSec,
+                minFileSizeMb = settings.minFileSizeMb,
+                blacklistedFolders = settings.blacklistedFolders,
+                whitelistedFolders = settings.whitelistedFolders,
+                whitelistEnabled = settings.whitelistEnabled,
+                watchedVideoIds = currentSettings.watchedVideoIds,
+                seenBaselineEpochSec = currentSettings.seenBaselineEpochSec
+            )
+
+            val normalizedOldPaths = movedOldPaths.map { it.lowercase(Locale.US) }.toSet()
+            val reconciled = scanned.filterNot { item ->
+                val p = item.filePath?.takeIf { it.isNotBlank() } ?: return@filterNot false
+                p.lowercase(Locale.US) in normalizedOldPaths && !File(p).exists()
+            }.toMutableList()
+
+            val scannedPathsLower = reconciled.mapNotNull {
+                it.filePath?.takeIf { p -> p.isNotBlank() }?.lowercase(Locale.US)
+            }.toSet()
+
+            for (moved in optimisticMovesByOriginalId.values) {
+                val movedPath = moved.filePath?.takeIf { it.isNotBlank() }
+                val alreadyIndexedByPath = movedPath != null &&
+                    movedPath.lowercase(Locale.US) in scannedPathsLower
+                val alreadyIndexedAtDest = reconciled.any {
+                    it.id == moved.id && it.relativePath.equals(moved.relativePath, ignoreCase = true)
+                }
+                val existsOnDisk = movedPath == null || File(movedPath).exists()
+                if (!alreadyIndexedByPath && !alreadyIndexedAtDest && existsOnDisk) {
+                    reconciled.removeAll { it.id == moved.id }
+                    reconciled.add(moved)
+                }
+            }
+
+            allVideos = videoRepository.filterAndSortVideos(
+                videos = reconciled,
+                sortField = settings.sortField,
+                sortAscending = settings.sortAscending,
+                searchQuery = searchQuery
+            )
         }
     }
 
@@ -1040,8 +1299,8 @@ fun AuraPlayerApp(
         }
     }
 
-    LaunchedEffect(showSplash) {
-        if (!showSplash) {
+    LaunchedEffect(showSplash, activePlayingVideo, pendingExternalVideoRequest) {
+        if (!showSplash && activePlayingVideo == null && pendingExternalVideoRequest == null) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val allFilesGranted = isAllFilesAccessGranted()
                 hasAllFilesAccess = allFilesGranted
@@ -1061,9 +1320,25 @@ fun AuraPlayerApp(
         }
     }
 
+    // One-time post-update "What's New" auto-popup when BuildConfig.VERSION_NAME changes
+    LaunchedEffect(Unit) {
+        snapshotFlow {
+            !showSplash &&
+                !showAllFilesAccessDialog &&
+                activePlayingVideo == null &&
+                pendingExternalVideoRequest == null
+        }.first { it }
+        if (!hasCheckedStartupWhatsNew) {
+            hasCheckedStartupWhatsNew = true
+            if (whatsNewRepository.shouldShowAutoChangelog(BuildConfig.VERSION_NAME)) {
+                showWhatsNewDialog = true
+            }
+        }
+    }
+
     // Automatic silent startup update check on Dispatchers.IO after splash settles
     LaunchedEffect(Unit) {
-        snapshotFlow { !showSplash && !showAllFilesAccessDialog }
+        snapshotFlow { !showSplash && !showAllFilesAccessDialog && activePlayingVideo == null && pendingExternalVideoRequest == null }
             .first { it }
         if (!hasCompletedStartupUpdateCheck) {
             hasCompletedStartupUpdateCheck = true
@@ -1391,6 +1666,7 @@ fun AuraPlayerApp(
                 overlayScreen == ActiveOverlayScreen.PLAYER_SETTINGS -> "PLAYER_SETTINGS"
                 overlayScreen == ActiveOverlayScreen.GESTURE_SETTINGS -> "GESTURE_SETTINGS"
                 overlayScreen == ActiveOverlayScreen.ABOUT -> "ABOUT"
+                overlayScreen == ActiveOverlayScreen.CHANGELOG -> "CHANGELOG"
                 overlayScreen == ActiveOverlayScreen.SETTINGS -> "SETTINGS"
                 overlayScreen == ActiveOverlayScreen.VAULT -> "VAULT"
                 else -> "MAIN"
@@ -1403,60 +1679,64 @@ fun AuraPlayerApp(
             }
             "PLAYER" -> {
                 activePlayingVideo?.let { playing ->
-                    VideoPlayerScreen(
-                        initialVideo = playing,
-                        playlist = activePlaylist,
-                        settings = settings,
-                        initialSavedPositionMs = playbackProgress.savedPositionMsFor(
-                            video = playing,
-                            fallbackSavedPosMs = settings.playbackPositionsMs[playing.id] ?: 0L
-                        ),
-                        forceResumeOnStart = forceResumeOnPlayerStart,
-                        onSavePlaybackProgress = { vid, posMs, totalDurationMs ->
-                            coroutineScope.launch {
-                                playbackProgressStore.saveProgress(vid, posMs, totalDurationMs)
-                                settingsStore.recordVideoPlayback(vid.id, vid.uri.toString(), posMs)
+                    androidx.compose.runtime.key(playing.id, playing.uri.toString()) {
+                        VideoPlayerScreen(
+                            initialVideo = playing,
+                            playlist = activePlaylist,
+                            settings = settings,
+                            initialSavedPositionMs = playbackProgress.savedPositionMsFor(
+                                video = playing,
+                                fallbackSavedPosMs = settings.playbackPositionsMs[playing.id] ?: 0L
+                            ),
+                            forceResumeOnStart = forceResumeOnPlayerStart,
+                            onSavePlaybackProgress = { vid, posMs, totalDurationMs, isPlaybackEnded ->
+                                coroutineScope.launch {
+                                    val effectiveDur = totalDurationMs.takeIf { it > 0L } ?: vid.durationMs.coerceAtLeast(0L)
+                                    val isWatched = isVideoPositionWatched(posMs, effectiveDur, isPlaybackEnded)
+                                    playbackProgressStore.saveProgress(vid, posMs, totalDurationMs, isPlaybackEnded)
+                                    settingsStore.recordVideoPlayback(vid.id, vid.uri.toString(), posMs, isWatched)
+                                }
+                            },
+                            onSaveBrightnessPreference = { videoUriKey, brightness ->
+                                coroutineScope.launch {
+                                    settingsStore.savePlayerBrightness(videoUriKey, brightness)
+                                }
+                            },
+                            onOpenSettingsFromPlayer = {
+                                settingsReturnScreen = if (playing.isVaultItem) {
+                                    ActiveOverlayScreen.VAULT
+                                } else {
+                                    ActiveOverlayScreen.NONE
+                                }
+                                overlayScreen = ActiveOverlayScreen.SETTINGS
+                            },
+                            onShareVideo = { vid ->
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = vid.mimeType.ifBlank { "video/*" }
+                                    putExtra(Intent.EXTRA_STREAM, vid.uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                activity.startActivity(Intent.createChooser(shareIntent, "Share Video"))
+                            },
+                            onRenameVideoFromPlayer = { vid, newBase ->
+                                renamePublicVideo(vid, newBase)
+                            },
+                            onDeleteVideoFromPlayer = { vid ->
+                                pendingDeleteVideos = listOf(vid)
+                            },
+                            onPipMetadataChanged = { w, h, rot, activelyPlaying ->
+                                pipVideoWidth = w
+                                pipVideoHeight = h
+                                pipVideoRotation = rot
+                                isPlayerPlaybackActive = activelyPlaying
+                            },
+                            onClosePlayer = {
+                                isPlayerPlaybackActive = false
+                                forceResumeOnPlayerStart = false
+                                activePlayingVideo = null
                             }
-                        },
-                        onSaveBrightnessPreference = { videoUriKey, brightness ->
-                            coroutineScope.launch {
-                                settingsStore.savePlayerBrightness(videoUriKey, brightness)
-                            }
-                        },
-                        onOpenSettingsFromPlayer = {
-                            settingsReturnScreen = if (playing.isVaultItem) {
-                                ActiveOverlayScreen.VAULT
-                            } else {
-                                ActiveOverlayScreen.NONE
-                            }
-                            overlayScreen = ActiveOverlayScreen.SETTINGS
-                        },
-                        onShareVideo = { vid ->
-                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = vid.mimeType.ifBlank { "video/*" }
-                                putExtra(Intent.EXTRA_STREAM, vid.uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            activity.startActivity(Intent.createChooser(shareIntent, "Share Video"))
-                        },
-                        onRenameVideoFromPlayer = { vid, newBase ->
-                            renamePublicVideo(vid, newBase)
-                        },
-                        onDeleteVideoFromPlayer = { vid ->
-                            pendingDeleteVideos = listOf(vid)
-                        },
-                        onPipMetadataChanged = { w, h, rot, activelyPlaying ->
-                            pipVideoWidth = w
-                            pipVideoHeight = h
-                            pipVideoRotation = rot
-                            isPlayerPlaybackActive = activelyPlaying
-                        },
-                        onClosePlayer = {
-                            isPlayerPlaybackActive = false
-                            forceResumeOnPlayerStart = false
-                            activePlayingVideo = null
-                        }
-                    )
+                        )
+                    }
                 }
             }
             "MEDIA_INFO" -> {
@@ -1706,6 +1986,32 @@ fun AuraPlayerApp(
                     }
                 }
             }
+            "CHANGELOG" -> {
+                PastelMeshBackground(modifier = Modifier.fillMaxSize()) {
+                    Scaffold(
+                        containerColor = Color.Transparent,
+                        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                        snackbarHost = {
+                                LiquidGlassCapsuleSnackbarHost(
+                                    hostState = snackbarHostState,
+                                    modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                                )
+                            }
+                    ) { paddingValues ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(paddingValues)
+                        ) {
+                            ChangelogScreen(
+                                repository = whatsNewRepository,
+                                currentVersion = BuildConfig.VERSION_NAME,
+                                onBack = { overlayScreen = ActiveOverlayScreen.SETTINGS }
+                            )
+                        }
+                    }
+                }
+            }
             "APPEARANCE_SETTINGS" -> {
                 PastelMeshBackground(modifier = Modifier.fillMaxSize()) {
                     Scaffold(
@@ -1901,6 +2207,9 @@ fun AuraPlayerApp(
                                 onUpdateBrightnessMemoryMode = {
                                     coroutineScope.launch { settingsStore.setBrightnessMemoryMode(it) }
                                 },
+                                onUpdateConfirmBeforeLeaving = {
+                                    coroutineScope.launch { settingsStore.setConfirmBeforeLeavingPlayback(it) }
+                                },
                                 onBack = { overlayScreen = ActiveOverlayScreen.SETTINGS }
                             )
                         }
@@ -1940,6 +2249,7 @@ fun AuraPlayerApp(
                                 },
                                 onOpenCodecDiagnostics = { overlayScreen = ActiveOverlayScreen.CODEC_DIAGNOSTICS },
                                 onOpenAbout = { overlayScreen = ActiveOverlayScreen.ABOUT },
+                                onOpenWhatsNew = { overlayScreen = ActiveOverlayScreen.CHANGELOG },
                                 onBack = { overlayScreen = settingsReturnScreen }
                             )
                         }
@@ -2059,7 +2369,7 @@ fun AuraPlayerApp(
                                     hostState = snackbarHostState,
                                     modifier = Modifier
                                         .windowInsetsPadding(WindowInsets.navigationBars)
-                                        .padding(bottom = 78.dp)
+                                        .padding(bottom = 112.dp)
                                 )
                             }
                         ) { innerPadding ->
@@ -2210,7 +2520,31 @@ fun AuraPlayerApp(
                                     currentTreePath = ""
                                 },
                                 selectedQuickFilter = selectedQuickFilter,
-                                onSelectQuickFilter = { selectedQuickFilter = it }
+                                onSelectQuickFilter = { selectedQuickFilter = it },
+                                onResumeContinueWatching = { vid ->
+                                    launchPlayer(vid, allVideos, forceResumeOnStart = true)
+                                },
+                                onDismissContinueWatching = { vid ->
+                                    coroutineScope.launch {
+                                        playbackProgressStore.clearProgress(vid)
+                                        settingsStore.clearVideoPlaybackPosition(vid.id)
+                                        playbackMemoryRepository.clearResumePosition(vid.id, vid.uri.toString())
+                                    }
+                                },
+                                onToggleGroupSeries = { enabled ->
+                                    coroutineScope.launch {
+                                        settingsStore.setGroupSeriesEnabled(enabled)
+                                    }
+                                },
+                                onOpenNetworkStream = {
+                                    showNetworkStreamDialog = true
+                                },
+                                onOpenWifiTransfer = {
+                                    showWifiTransferSheet = true
+                                },
+                                onPlayEpisodeWithResume = { vid, list, forceResume ->
+                                    launchPlayer(vid, list, forceResumeOnStart = forceResume)
+                                }
                             )
 
                             // Innermost root BackHandler for multi-select priority
@@ -2334,23 +2668,130 @@ fun AuraPlayerApp(
                                 extraCreatedFolders = extraCreatedFolders + createdPath
                             },
                             onSelectFolder = { destinationPath ->
+                                val cleanDestPath = destinationPath.trim().trim('/')
+                                val destFolderName = cleanDestPath.substringAfterLast('/', cleanDestPath)
+                                val isMove = mode == FolderPickerMode.MOVE
+                                val targetVolumeId = selectedStorageVolumeId
                                 folderPickerMode = null
                                 selectedVideoIds = emptySet()
+
                                 coroutineScope.launch {
-                                    val result = if (mode == FolderPickerMode.MOVE) {
-                                        videoRepository.moveVideosToFolder(targetVideos, destinationPath)
-                                    } else {
-                                        videoRepository.copyVideosToFolder(targetVideos, destinationPath)
+                                    fileTransferProgress = FileTransferProgressState(
+                                        isMove = isMove,
+                                        destinationFolderName = destFolderName,
+                                        completedCount = 0,
+                                        totalCount = targetVideos.size.coerceAtLeast(1),
+                                        currentFileName = targetVideos.firstOrNull()?.displayName.orEmpty(),
+                                        progressFraction = 0f
+                                    )
+                                    showFileTransferProgressUi = false
+                                    val revealProgressJob = launch {
+                                        delay(300L)
+                                        if (fileTransferProgress != null) {
+                                            showFileTransferProgressUi = true
+                                        }
                                     }
-                                    when (result) {
-                                        is BatchFileOperationResult.Completed -> {
-                                            refreshAllVideos(autoSeedIfEmpty = false)
-                                            val verb = if (mode == FolderPickerMode.MOVE) "Moved" else "Copied"
-                                            snackbarHostState.showSnackbar(
-                                                "$verb ${result.processedCount} video(s) to $destinationPath"
+
+                                    val result = try {
+                                        val progressCallback: (Int, Int, String, Float) -> Unit =
+                                            { done, total, fileName, fraction ->
+                                                coroutineScope.launch(Dispatchers.Main) {
+                                                    fileTransferProgress = FileTransferProgressState(
+                                                        isMove = isMove,
+                                                        destinationFolderName = destFolderName,
+                                                        completedCount = done,
+                                                        totalCount = total,
+                                                        currentFileName = fileName,
+                                                        progressFraction = fraction
+                                                    )
+                                                }
+                                            }
+                                        if (isMove) {
+                                            videoRepository.moveVideosToFolder(
+                                                videos = targetVideos,
+                                                targetRelativePath = cleanDestPath,
+                                                targetVolumeId = targetVolumeId,
+                                                onProgress = progressCallback
+                                            )
+                                        } else {
+                                            videoRepository.copyVideosToFolder(
+                                                videos = targetVideos,
+                                                targetRelativePath = cleanDestPath,
+                                                targetVolumeId = targetVolumeId,
+                                                onProgress = progressCallback
                                             )
                                         }
+                                    } finally {
+                                        revealProgressJob.cancel()
+                                        showFileTransferProgressUi = false
+                                        fileTransferProgress = null
+                                    }
+
+                                    when (result) {
+                                        is BatchFileOperationResult.Completed -> {
+                                            if (cleanDestPath.isNotEmpty()) {
+                                                extraCreatedFolders = extraCreatedFolders + cleanDestPath
+                                            }
+                                            // Immediate optimistic in-memory update so destination folder
+                                            // displays the moved/copied videos with zero delay
+                                            if (isMove && result.updatedVideosByOriginalId.isNotEmpty()) {
+                                                val optimisticList = allVideos.map { existing ->
+                                                    result.updatedVideosByOriginalId[existing.id] ?: existing
+                                                }
+                                                allVideos = videoRepository.filterAndSortVideos(
+                                                    videos = optimisticList,
+                                                    sortField = settings.sortField,
+                                                    sortAscending = settings.sortAscending,
+                                                    searchQuery = searchQuery
+                                                )
+                                            } else if (!isMove && result.createdVideos.isNotEmpty()) {
+                                                val existingIds = allVideos.map { it.id }.toSet()
+                                                val newItems = result.createdVideos.filterNot { it.id in existingIds }
+                                                if (newItems.isNotEmpty()) {
+                                                    allVideos = videoRepository.filterAndSortVideos(
+                                                        videos = allVideos + newItems,
+                                                        sortField = settings.sortField,
+                                                        sortAscending = settings.sortAscending,
+                                                        searchQuery = searchQuery
+                                                    )
+                                                }
+                                            }
+
+                                            val verb = if (isMove) "Moved" else "Copied"
+                                            vaultToastEvent = VaultToastEvent(
+                                                message = "$verb to $destFolderName",
+                                                type = VaultToastType.INFO
+                                            )
+
+                                            // Lightweight background MediaStore sync after MediaScanner settles
+                                            val movedOldPaths = if (isMove) {
+                                                targetVideos.mapNotNull { it.filePath?.takeIf { p -> p.isNotBlank() } }.toSet()
+                                            } else {
+                                                emptySet()
+                                            }
+                                            launch {
+                                                delay(450L)
+                                                syncLibraryAfterFileTransfer(
+                                                    optimisticMovesByOriginalId = if (isMove) result.updatedVideosByOriginalId else emptyMap(),
+                                                    movedOldPaths = movedOldPaths
+                                                )
+                                            }
+                                        }
                                         is BatchFileOperationResult.RequiresDeleteConfirmation -> {
+                                            if (cleanDestPath.isNotEmpty()) {
+                                                extraCreatedFolders = extraCreatedFolders + cleanDestPath
+                                            }
+                                            if (isMove && result.updatedVideosByOriginalId.isNotEmpty()) {
+                                                val optimisticList = allVideos.map { existing ->
+                                                    result.updatedVideosByOriginalId[existing.id] ?: existing
+                                                }
+                                                allVideos = videoRepository.filterAndSortVideos(
+                                                    videos = optimisticList,
+                                                    sortField = settings.sortField,
+                                                    sortAscending = settings.sortAscending,
+                                                    searchQuery = searchQuery
+                                                )
+                                            }
                                             deleteRequestLauncher.launch(
                                                 IntentSenderRequest.Builder(result.deleteIntentSender).build()
                                             )
@@ -2407,7 +2848,17 @@ fun AuraPlayerApp(
         }
     }
 
-        // 1-second floating Capsule Toast Pill for Private Vault Lock & Restore
+        // Floating Liquid Glass Progress Indicator (shown only when cross-volume move/copy > 300ms)
+        LiquidGlassFileTransferProgressPill(
+            visible = showFileTransferProgressUi && fileTransferProgress != null,
+            state = fileTransferProgress,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(horizontal = 20.dp, vertical = 22.dp)
+        )
+
+        // Floating Capsule Toast Pill for Private Vault & File Move/Copy Confirmations
         VaultNotificationPill(
             event = vaultToastEvent,
             onDismiss = { vaultToastEvent = null },
@@ -2524,7 +2975,44 @@ fun AuraPlayerApp(
             )
         }
 
-        if (showUpdateBottomSheet && startupUpdateRelease != null) {
+        if (showNetworkStreamDialog) {
+            NetworkStreamDialog(
+                streamHistoryRepository = streamHistoryRepository,
+                onDismiss = { showNetworkStreamDialog = false },
+                onPlayStream = { streamUrl -> launchNetworkStream(streamUrl) }
+            )
+        }
+
+        if (showWifiTransferSheet) {
+            WifiTransferSheet(
+                onDismiss = {
+                    showWifiTransferSheet = false
+                    refreshAllVideos(autoSeedIfEmpty = false)
+                    coroutineScope.launch {
+                        snackbarHostState.currentSnackbarData?.dismiss()
+                        snackbarHostState.showSnackbar("Wi-Fi Transfer server stopped")
+                    }
+                },
+                onPlayReceivedVideo = { video ->
+                    showWifiTransferSheet = false
+                    refreshAllVideos(autoSeedIfEmpty = false)
+                    launchPlayer(video, listOf(video) + allVideos, forceResumeOnStart = false)
+                }
+            )
+        }
+
+        if (showWhatsNewDialog) {
+            WhatsNewDialog(
+                repository = whatsNewRepository,
+                currentVersion = BuildConfig.VERSION_NAME,
+                onDismiss = {
+                    whatsNewRepository.markChangelogSeen(BuildConfig.VERSION_NAME)
+                    showWhatsNewDialog = false
+                }
+            )
+        }
+
+        if (!showWhatsNewDialog && showUpdateBottomSheet && startupUpdateRelease != null) {
             val activeRelease = startupUpdateRelease!!
             LiquidGlassUpdateDialog(
                 release = activeRelease,
@@ -2550,6 +3038,129 @@ fun AuraPlayerApp(
                 scaleOut(targetScale = 1.04f, animationSpec = tween(durationMillis = 300))
         ) {
             SplashScreen(onSplashFinished = { showSplash = false })
+        }
+    }
+}
+
+@Composable
+private fun LiquidGlassFileTransferProgressPill(
+    visible: Boolean,
+    state: FileTransferProgressState?,
+    modifier: Modifier = Modifier
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val primary = colorScheme.primary
+    val pillShape = RoundedCornerShape(22.dp)
+
+    AnimatedVisibility(
+        visible = visible && state != null,
+        enter = fadeIn(animationSpec = tween(180)) +
+            slideInVertically(animationSpec = tween(220)) { it / 2 },
+        exit = fadeOut(animationSpec = tween(160)) +
+            slideOutVertically(animationSpec = tween(180)) { it / 2 },
+        modifier = modifier
+    ) {
+        val current = state ?: return@AnimatedVisibility
+        val actionVerb = if (current.isMove) "Moving" else "Copying"
+        val pct = (current.progressFraction.coerceIn(0f, 1f) * 100f).toInt()
+
+        Surface(
+            shape = pillShape,
+            color = colorScheme.surfaceContainerHigh,
+            tonalElevation = 8.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 420.dp)
+                .shadow(
+                    elevation = 16.dp,
+                    shape = pillShape,
+                    ambientColor = primary.copy(alpha = 0.22f),
+                    spotColor = primary.copy(alpha = 0.26f)
+                )
+                .clip(pillShape)
+                .border(
+                    width = 1.dp,
+                    color = primary.copy(alpha = 0.25f),
+                    shape = pillShape
+                )
+                .testTag("file_transfer_progress_pill")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                primary.copy(alpha = 0.08f),
+                                Color.Transparent
+                            )
+                        )
+                    )
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(primary.copy(alpha = 0.14f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DriveFileMove,
+                            contentDescription = null,
+                            tint = primary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "$actionVerb to ${current.destinationFolderName}",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colorScheme.onSurface,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (current.currentFileName.isNotBlank()) {
+                            Text(
+                                text = if (current.totalCount > 1) {
+                                    "${(current.completedCount + 1).coerceAtMost(current.totalCount)}/${current.totalCount} • ${current.currentFileName}"
+                                } else {
+                                    current.currentFileName
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "$pct%",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = primary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                LinearProgressIndicator(
+                    progress = { current.progressFraction.coerceIn(0f, 1f) },
+                    color = primary,
+                    trackColor = primary.copy(alpha = 0.16f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(CircleShape)
+                )
+            }
         }
     }
 }
@@ -2680,3 +3291,407 @@ private fun LiquidGlassCapsuleToastPill(
         )
     }
 }
+
+@Suppress("DEPRECATION")
+@Composable
+private fun NetworkStreamDialog(
+    streamHistoryRepository: StreamHistoryRepository,
+    onDismiss: () -> Unit,
+    onPlayStream: (String) -> Unit
+) {
+    val palette = LocalExtendedPalette.current
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
+    var urlInput by rememberSaveable { mutableStateOf("") }
+    var savedStreams by remember { mutableStateOf(streamHistoryRepository.loadStreams()) }
+    var renamingTarget by remember { mutableStateOf<SavedStreamEntry?>(null) }
+    var renameInput by remember { mutableStateOf("") }
+    val trimmedUrl = urlInput.trim()
+    val isValidStream = remember(trimmedUrl) { isValidNetworkStreamUrl(trimmedUrl) }
+    val showValidationHint = trimmedUrl.isNotEmpty() && !isValidStream
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = palette.sheetBackground,
+            border = BorderStroke(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (palette.isDark) 0.35f else 0.55f)
+            ),
+            tonalElevation = 8.dp,
+            shadowElevation = 18.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 460.dp)
+                .testTag("network_stream_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 22.dp, vertical = 20.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(primaryColor.copy(alpha = 0.14f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Language,
+                            contentDescription = null,
+                            tint = primaryColor,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Network Stream",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.primaryText
+                        )
+                        Text(
+                            text = "HTTP, HTTPS, RTSP, RTMP, UDP, HLS (.m3u8)",
+                            fontSize = 12.sp,
+                            color = palette.secondaryText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                OutlinedTextField(
+                    value = urlInput,
+                    onValueChange = { urlInput = it },
+                    singleLine = true,
+                    placeholder = {
+                        Text(
+                            text = "https://example.com/stream.m3u8",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    trailingIcon = {
+                        IconButton(
+                            onClick = {
+                                val pasted = runCatching {
+                                    clipboardManager.getText()?.text
+                                }.getOrNull()?.takeIf { it.isNotBlank() }
+                                    ?: runCatching {
+                                        val systemClipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
+                                            as? android.content.ClipboardManager
+                                        systemClipboard?.primaryClip
+                                            ?.takeIf { it.itemCount > 0 }
+                                            ?.getItemAt(0)
+                                            ?.coerceToText(context)
+                                            ?.toString()
+                                    }.getOrNull()
+                                if (!pasted.isNullOrBlank()) {
+                                    urlInput = pasted.trim()
+                                }
+                            },
+                            modifier = Modifier.testTag("network_stream_paste_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentPaste,
+                                contentDescription = "Paste stream URL",
+                                tint = primaryColor,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    },
+                    isError = showValidationHint,
+                    supportingText = if (showValidationHint) {
+                        {
+                            Text(
+                                text = "Enter a valid stream URL starting with http://, https://, rtsp://, rtmp://, or udp://",
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Go
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onGo = {
+                            if (isValidStream) {
+                                onPlayStream(trimmedUrl)
+                            }
+                        }
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = primaryColor,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                        focusedLabelColor = primaryColor,
+                        cursorColor = primaryColor,
+                        focusedTextColor = palette.primaryText,
+                        unfocusedTextColor = palette.primaryText
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("network_stream_url_input")
+                )
+
+                if (savedStreams.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = "Recent & Saved Streams",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.secondaryText,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .testTag("network_stream_history_list")
+                    ) {
+                        items(savedStreams, key = { it.url }) { entry ->
+                            val rowShape = RoundedCornerShape(12.dp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(rowShape)
+                                    .background(
+                                        if (entry.isPinned) {
+                                            primaryColor.copy(alpha = if (palette.isDark) 0.12f else 0.08f)
+                                        } else {
+                                            palette.primaryText.copy(alpha = if (palette.isDark) 0.06f else 0.04f)
+                                        }
+                                    )
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (entry.isPinned) {
+                                            primaryColor.copy(alpha = 0.28f)
+                                        } else {
+                                            MaterialTheme.colorScheme.outlineVariant.copy(
+                                                alpha = if (palette.isDark) 0.30f else 0.50f
+                                            )
+                                        },
+                                        shape = rowShape
+                                    )
+                                    .clickable { onPlayStream(entry.url) }
+                                    .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
+                                    .testTag("network_stream_history_item")
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 6.dp)
+                                ) {
+                                    Text(
+                                        text = entry.title,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.primaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = entry.url,
+                                        fontSize = 11.sp,
+                                        color = palette.secondaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                savedStreams = streamHistoryRepository.togglePin(entry.url)
+                                            }
+                                            .testTag("network_stream_pin_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (entry.isPinned) {
+                                                Icons.Rounded.PushPin
+                                            } else {
+                                                Icons.Outlined.PushPin
+                                            },
+                                            contentDescription = if (entry.isPinned) "Unpin stream" else "Pin stream",
+                                            tint = primaryColor,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                renamingTarget = entry
+                                                renameInput = entry.title
+                                            }
+                                            .testTag("network_stream_rename_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Edit,
+                                            contentDescription = "Rename stream",
+                                            tint = primaryColor,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                savedStreams = streamHistoryRepository.delete(entry.url)
+                                            }
+                                            .testTag("network_stream_delete_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Remove stream",
+                                            tint = primaryColor,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                Row(
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("network_stream_cancel_button")
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            color = palette.secondaryText,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = { onPlayStream(trimmedUrl) },
+                        enabled = isValidStream,
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = primaryColor,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier.testTag("network_stream_play_button")
+                    ) {
+                        Text(
+                            text = "Play",
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    val activeRenameTarget = renamingTarget
+    if (activeRenameTarget != null) {
+        AlertDialog(
+            onDismissRequest = { renamingTarget = null },
+            shape = RoundedCornerShape(22.dp),
+            containerColor = palette.sheetBackground,
+            titleContentColor = palette.primaryText,
+            textContentColor = palette.primaryText,
+            title = {
+                Text(
+                    text = "Rename Stream",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    singleLine = true,
+                    placeholder = { Text("Live Sports HD") },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            savedStreams = streamHistoryRepository.rename(
+                                activeRenameTarget.url,
+                                renameInput
+                            )
+                            renamingTarget = null
+                        }
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = primaryColor,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                        cursorColor = primaryColor,
+                        focusedTextColor = palette.primaryText,
+                        unfocusedTextColor = palette.primaryText
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("network_stream_rename_input")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        savedStreams = streamHistoryRepository.rename(
+                            activeRenameTarget.url,
+                            renameInput
+                        )
+                        renamingTarget = null
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = primaryColor,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    modifier = Modifier.testTag("network_stream_rename_save_button")
+                ) {
+                    Text("Save", fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingTarget = null }) {
+                    Text("Cancel", color = palette.secondaryText)
+                }
+            }
+        )
+    }
+}
+

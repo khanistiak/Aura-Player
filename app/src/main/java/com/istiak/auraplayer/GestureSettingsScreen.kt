@@ -76,7 +76,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import com.istiak.auraplayer.ui.components.MinimalSingleChoiceDialog
+import com.istiak.auraplayer.ui.components.PremiumPastelIconBadge
+import com.istiak.auraplayer.ui.components.PremiumSettingSwitch
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
 import com.istiak.auraplayer.ui.components.recordFrostedBackdrop
 import com.istiak.auraplayer.ui.components.rememberScrollAwareGlassLayout
@@ -509,22 +514,7 @@ private fun GsFrostedSection(
 
 @Composable
 private fun GsIconBadge(icon: ImageVector) {
-    val isDark = LocalExtendedPalette.current.isDark
-    val bg = if (isDark) GsCobaltActive.copy(alpha = 0.18f) else GsIconBgLight
-    Box(
-        modifier = Modifier
-            .size(32.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(bg),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (isDark) Color(0xFF60A5FA) else GsCobaltActive,
-            modifier = Modifier.size(18.dp)
-        )
-    }
+    PremiumPastelIconBadge(icon = icon)
 }
 
 @Composable
@@ -538,6 +528,7 @@ private fun GsHighlightSwitchRow(
 ) {
     val palette = LocalExtendedPalette.current
     val isDark = palette.isDark
+    val rowShape = RoundedCornerShape(14.dp)
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -545,9 +536,15 @@ private fun GsHighlightSwitchRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 6.dp, vertical = 2.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .clickable { onCheckedChange(!checked) }
-                .padding(horizontal = 8.dp, vertical = 8.dp)
+                .clip(rowShape)
+                .background(Color.Transparent, rowShape)
+                .toggleable(
+                    value = checked,
+                    enabled = true,
+                    role = Role.Switch,
+                    onValueChange = onCheckedChange
+                )
+                .padding(horizontal = 10.dp, vertical = 8.dp)
         ) {
             GsIconBadge(icon = icon)
             Spacer(modifier = Modifier.width(12.dp))
@@ -572,21 +569,10 @@ private fun GsHighlightSwitchRow(
                     lineHeight = 15.sp
                 )
             }
-            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-                Switch(
-                    checked = checked,
-                    onCheckedChange = onCheckedChange,
-                    modifier = Modifier.scale(0.85f),
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = GsCobaltActive,
-                        checkedBorderColor = Color.Transparent,
-                        uncheckedThumbColor = Color.White,
-                        uncheckedTrackColor = if (isDark) Color(0xFF334155) else Color(0xFFCBD5E1),
-                        uncheckedBorderColor = Color.Transparent
-                    )
-                )
-            }
+            PremiumSettingSwitch(
+                checked = checked,
+                onCheckedChange = null
+            )
         }
         if (showDivider) {
             HorizontalDivider(

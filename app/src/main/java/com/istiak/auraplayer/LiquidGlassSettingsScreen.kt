@@ -91,8 +91,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.selection.toggleable
 import com.istiak.auraplayer.ui.components.FrostedBackdropState
 import com.istiak.auraplayer.ui.components.FrostedGlassSurface
+import com.istiak.auraplayer.ui.components.PremiumPastelIconBadge
+import com.istiak.auraplayer.ui.components.PremiumSettingSwitch
 import com.istiak.auraplayer.ui.components.MinimalSingleChoiceDialog
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
 import com.istiak.auraplayer.ui.components.crystalOuterShadow
@@ -738,15 +742,9 @@ private fun LiquidGlassStickyPreviewSection(
                             )
                         }
 
-                        Switch(
+                        PremiumSettingSwitch(
                             checked = previewSwitchChecked,
                             onCheckedChange = { previewSwitchChecked = it },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-                                checkedTrackColor = primaryAccent,
-                                uncheckedThumbColor = palette.secondaryText,
-                                uncheckedTrackColor = palette.neutralChipBg
-                            ),
                             modifier = Modifier.testTag("liquid_glass_preview_switch")
                         )
                     }
@@ -888,21 +886,7 @@ private fun LgSectionCard(
 
 @Composable
 private fun LgIconBadge(icon: ImageVector) {
-    val primary = MaterialTheme.colorScheme.primary
-    Box(
-        modifier = Modifier
-            .size(36.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(primary.copy(alpha = 0.12f)),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = primary,
-            modifier = Modifier.size(19.dp)
-        )
-    }
+    PremiumPastelIconBadge(icon = icon)
 }
 
 @Composable
@@ -916,17 +900,24 @@ private fun LgUniformSwitchRow(
     enabled: Boolean = true
 ) {
     val palette = LocalExtendedPalette.current
-    val primary = MaterialTheme.colorScheme.primary
-    val onPrimary = MaterialTheme.colorScheme.onPrimary
+    val rowShape = RoundedCornerShape(14.dp)
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
+            .padding(horizontal = 6.dp, vertical = 2.dp)
             .heightIn(min = 60.dp)
-            .alpha(if (enabled) 1f else 0.48f)
-            .clickable(enabled = enabled) { onCheckedChange(!checked) }
-            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .alpha(if (enabled) 1f else 0.5f)
+            .clip(rowShape)
+            .background(Color.Transparent, rowShape)
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .padding(horizontal = 10.dp, vertical = 10.dp)
             .testTag(testTag)
     ) {
         LgIconBadge(icon = icon)
@@ -952,16 +943,10 @@ private fun LgUniformSwitchRow(
                 lineHeight = 16.sp
             )
         }
-        Switch(
+        PremiumSettingSwitch(
             checked = checked,
-            enabled = enabled,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = onPrimary,
-                checkedTrackColor = primary,
-                uncheckedThumbColor = palette.secondaryText,
-                uncheckedTrackColor = palette.neutralChipBg
-            )
+            onCheckedChange = null,
+            enabled = enabled
         )
     }
 }

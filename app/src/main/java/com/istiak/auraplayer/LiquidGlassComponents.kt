@@ -54,7 +54,11 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SortByAlpha
 import androidx.compose.material.icons.outlined.FolderSpecial
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -113,9 +117,7 @@ fun matchesQuickFilter(
 ): Boolean = when (filter) {
     LibraryQuickFilter.ALL -> true
     LibraryQuickFilter.UNWATCHED -> {
-        val isWatched = video.id in watchedVideoIds ||
-            playbackProgress.findProgress(video)?.isCompleted == true ||
-            playbackProgress.watchProgressFractionFor(video) >= 0.90f
+        val isWatched = playbackProgress.isWatched(video)
         !isWatched
     }
     LibraryQuickFilter.HIGH_RES -> {
@@ -166,6 +168,10 @@ fun LiquidGlassHeaderContent(
     onOpenSortDialog: () -> Unit,
     onOpenSettings: () -> Unit,
     onMarkAllAsSeen: () -> Unit = {},
+    groupSeriesEnabled: Boolean = true,
+    onToggleGroupSeries: (Boolean) -> Unit = {},
+    onOpenNetworkStream: () -> Unit = {},
+    onOpenWifiTransfer: () -> Unit = {},
     selectedQuickFilter: LibraryQuickFilter = LibraryQuickFilter.ALL,
     onSelectQuickFilter: (LibraryQuickFilter) -> Unit = {},
     showFullNames: Boolean = false,
@@ -335,9 +341,88 @@ fun LiquidGlassHeaderContent(
                     DropdownMenu(
                         expanded = showOverflowMenu,
                         onDismissRequest = { showOverflowMenu = false },
+                        shape = RoundedCornerShape(18.dp),
                         containerColor = palette.sheetBackground,
                         modifier = Modifier.testTag("top_overflow_dropdown")
                     ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "Network Stream",
+                                    color = palette.primaryText,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Language,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onOpenNetworkStream()
+                            },
+                            modifier = Modifier.testTag("menu_network_stream")
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "Wi-Fi Transfer",
+                                    color = palette.primaryText,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.WifiTethering,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onOpenWifiTransfer()
+                            },
+                            modifier = Modifier.testTag("menu_wifi_transfer")
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "Group Series",
+                                    color = palette.primaryText,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.VideoLibrary,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            trailingIcon = if (groupSeriesEnabled) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Enabled",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onToggleGroupSeries(!groupSeriesEnabled)
+                            },
+                            modifier = Modifier.testTag("menu_group_series")
+                        )
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -350,7 +435,7 @@ fun LiquidGlassHeaderContent(
                                 Icon(
                                     imageVector = Icons.Filled.DoneAll,
                                     contentDescription = null,
-                                    tint = palette.brandTitleColor,
+                                    tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(18.dp)
                                 )
                             },
@@ -696,6 +781,10 @@ fun LiquidGlassTopHeader(
     onOpenSortDialog: () -> Unit,
     onOpenSettings: () -> Unit,
     onMarkAllAsSeen: () -> Unit = {},
+    groupSeriesEnabled: Boolean = true,
+    onToggleGroupSeries: (Boolean) -> Unit = {},
+    onOpenNetworkStream: () -> Unit = {},
+    onOpenWifiTransfer: () -> Unit = {},
     selectedQuickFilter: LibraryQuickFilter = LibraryQuickFilter.ALL,
     onSelectQuickFilter: (LibraryQuickFilter) -> Unit = {},
     showFullNames: Boolean = false,
@@ -736,6 +825,10 @@ fun LiquidGlassTopHeader(
                     onOpenSortDialog = onOpenSortDialog,
                     onOpenSettings = onOpenSettings,
                     onMarkAllAsSeen = onMarkAllAsSeen,
+                    groupSeriesEnabled = groupSeriesEnabled,
+                    onToggleGroupSeries = onToggleGroupSeries,
+                    onOpenNetworkStream = onOpenNetworkStream,
+                    onOpenWifiTransfer = onOpenWifiTransfer,
                     selectedQuickFilter = selectedQuickFilter,
                     onSelectQuickFilter = onSelectQuickFilter,
                     showFullNames = showFullNames
@@ -761,6 +854,10 @@ fun LiquidGlassTopHeader(
                     onOpenSortDialog = onOpenSortDialog,
                     onOpenSettings = onOpenSettings,
                     onMarkAllAsSeen = onMarkAllAsSeen,
+                    groupSeriesEnabled = groupSeriesEnabled,
+                    onToggleGroupSeries = onToggleGroupSeries,
+                    onOpenNetworkStream = onOpenNetworkStream,
+                    onOpenWifiTransfer = onOpenWifiTransfer,
                     selectedQuickFilter = selectedQuickFilter,
                     onSelectQuickFilter = onSelectQuickFilter,
                     showFullNames = showFullNames

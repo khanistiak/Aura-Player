@@ -229,11 +229,13 @@ data class AppSettingsState(
     val sortAscending: Boolean = true,
     val viewMode: LibraryViewMode = LibraryViewMode.TREE,
     val layoutMode: LibraryLayoutMode = LibraryLayoutMode.LIST,
+    val groupSeriesEnabled: Boolean = true,
     val enabledFields: Set<DisplayField> = DisplayField.defaultSet,
 
     // Playback & Duration Tracking
     val lastPlayedVideoUri: String? = null,
     val watchedVideoIds: Set<Long> = emptySet(),
+    val markedSeenVideoIds: Set<Long> = emptySet(),
     val seenBaselineEpochSec: Long = 0L,
     val playbackPositionsMs: Map<Long, Long> = emptyMap(),
     val cachedDurationsMs: Map<Long, Long> = emptyMap(),
@@ -326,10 +328,12 @@ class SettingsDataStore(private val context: Context) {
         val SORT_ASCENDING = booleanPreferencesKey("sort_ascending")
         val VIEW_MODE = stringPreferencesKey("view_mode")
         val LAYOUT_MODE = stringPreferencesKey("layout_mode")
+        val GROUP_SERIES_ENABLED = booleanPreferencesKey("group_series_enabled")
         val ENABLED_FIELDS = stringSetPreferencesKey("enabled_fields")
 
         val LAST_PLAYED_URI = stringPreferencesKey("last_played_uri")
         val WATCHED_VIDEO_IDS = stringSetPreferencesKey("watched_video_ids")
+        val MARKED_SEEN_VIDEO_IDS = stringSetPreferencesKey("marked_seen_video_ids")
         val SEEN_BASELINE_EPOCH_SEC = longPreferencesKey("seen_baseline_epoch_sec")
         val PLAYBACK_POSITIONS = stringSetPreferencesKey("playback_positions")
         val CACHED_DURATIONS = stringSetPreferencesKey("cached_durations")
@@ -369,6 +373,8 @@ class SettingsDataStore(private val context: Context) {
         }?.toSet() ?: DisplayField.defaultSet
 
         val watchedIds = prefs[Keys.WATCHED_VIDEO_IDS]?.mapNotNull { it.toLongOrNull() }?.toSet()
+            ?: emptySet()
+        val markedSeenIds = prefs[Keys.MARKED_SEEN_VIDEO_IDS]?.mapNotNull { it.toLongOrNull() }?.toSet()
             ?: emptySet()
 
         val positionsMap = parseLongPairMap(prefs[Keys.PLAYBACK_POSITIONS])
@@ -452,9 +458,11 @@ class SettingsDataStore(private val context: Context) {
             sortAscending = prefs[Keys.SORT_ASCENDING] ?: true,
             viewMode = viewMode,
             layoutMode = layoutMode,
+            groupSeriesEnabled = prefs[Keys.GROUP_SERIES_ENABLED] ?: true,
             enabledFields = enabledFields,
             lastPlayedVideoUri = prefs[Keys.LAST_PLAYED_URI],
             watchedVideoIds = watchedIds,
+            markedSeenVideoIds = markedSeenIds,
             seenBaselineEpochSec = prefs[Keys.SEEN_BASELINE_EPOCH_SEC] ?: 0L,
             playbackPositionsMs = positionsMap,
             cachedDurationsMs = cachedDurationsMap,
@@ -891,7 +899,12 @@ class SettingsDataStore(private val context: Context) {
         }
     }
 
-    suspend fun recordVideoPlayback(videoId: Long, videoUri: String, positionMs: Long) {
+    suspend fun recordVideoPlayback(
+        videoId: Long,
+        videoUri: String,
+        positionMs: Long,
+        isWatched: Boolean = false
+    ) {
         context.appDataStore.edit { prefs ->
             prefs[Keys.LAST_PLAYED_URI] = videoUri
 
@@ -899,10 +912,31 @@ class SettingsDataStore(private val context: Context) {
             watched.add(videoId.toString())
             prefs[Keys.WATCHED_VIDEO_IDS] = watched
 
+            if (!isWatched) {
+                val markedSeen = prefs[Keys.MARKED_SEEN_VIDEO_IDS]?.toMutableSet()
+                if (markedSeen != null && markedSeen.remove(videoId.toString())) {
+                    prefs[Keys.MARKED_SEEN_VIDEO_IDS] = markedSeen
+                }
+            }
+
             val posEntries = prefs[Keys.PLAYBACK_POSITIONS]?.toMutableSet() ?: mutableSetOf()
             posEntries.removeAll { it.startsWith("$videoId:") }
             posEntries.add("$videoId:$positionMs")
             prefs[Keys.PLAYBACK_POSITIONS] = posEntries
+        }
+    }
+
+    suspend fun clearVideoPlaybackPosition(videoId: Long) {
+        context.appDataStore.edit { prefs ->
+            val posEntries = prefs[Keys.PLAYBACK_POSITIONS]?.toMutableSet() ?: return@edit
+            posEntries.removeAll { it.startsWith("$videoId:") }
+            prefs[Keys.PLAYBACK_POSITIONS] = posEntries
+        }
+    }
+
+    suspend fun setGroupSeriesEnabled(enabled: Boolean) {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.GROUP_SERIES_ENABLED] = enabled
         }
     }
 
