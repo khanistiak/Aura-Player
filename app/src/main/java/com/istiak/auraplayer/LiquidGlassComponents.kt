@@ -67,6 +67,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -179,6 +180,7 @@ fun LiquidGlassHeaderContent(
 ) {
     val palette = LocalExtendedPalette.current
     val isDark = palette.isDark
+    val isAuraShareRunning by AuraShareService.isWifiServerRunning.collectAsState()
     val topSpecularRim = if (isDark) Color.White.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.85f)
     var showOverflowMenu by remember { mutableStateOf(false) }
     val cleanPath = currentPath.trim('/')
@@ -263,11 +265,42 @@ fun LiquidGlassHeaderContent(
                 )
             }
 
-            // Clean inline action icons (Private Vault, Search, Sort AZ, Settings, More) with balanced spacing
+            // Clean inline action icons (Aura Share Active when running, Private Vault, Search, Sort AZ, Settings, More)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(1.dp)
             ) {
+                if (isAuraShareRunning) {
+                    IconButton(
+                        onClick = onOpenWifiTransfer,
+                        modifier = Modifier
+                            .size(38.dp)
+                            .testTag("top_aura_share_active_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.WifiTethering,
+                                contentDescription = "Aura Share Active",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF22C55E))
+                                    .border(
+                                        width = 1.dp,
+                                        color = MaterialTheme.colorScheme.surface,
+                                        shape = CircleShape
+                                    )
+                                    .testTag("top_aura_share_active_dot")
+                            )
+                        }
+                    }
+                }
+
                 IconButton(
                     onClick = onOpenVault,
                     modifier = Modifier
@@ -382,6 +415,18 @@ fun LiquidGlassHeaderContent(
                                     tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(18.dp)
                                 )
+                            },
+                            trailingIcon = if (isAuraShareRunning) {
+                                {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF22C55E))
+                                    )
+                                }
+                            } else {
+                                null
                             },
                             onClick = {
                                 showOverflowMenu = false

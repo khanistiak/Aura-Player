@@ -8,50 +8,42 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
+enum class ReleaseChangeCategory(val label: String) {
+    NEW("New"),
+    IMPROVED("Improved"),
+    FIXED("Fixed")
+}
+
+data class CategorizedReleaseSection(
+    val category: ReleaseChangeCategory,
+    val items: List<String>
+)
+
 /**
- * Single parsed changelog highlight item rendered inside [WhatsNewDialog] and [ChangelogScreen].
+ * Single parsed changelog highlight item rendered inside [WhatsNewDialog], [ChangelogScreen],
+ * and [LiquidGlassUpdateDialog].
  */
 data class ReleaseNote(
     val title: String,
-    val description: String = ""
+    val description: String = "",
+    val category: ReleaseChangeCategory = ReleaseChangeCategory.IMPROVED
 ) {
     /**
-     * Returns a crisp, scannable single-line summary (~10–14 words max) for [WhatsNewDialog].
+     * Returns the full, clean bullet text without any word/character slicing.
      */
-    fun toConcisePopupBullet(): String {
-        val cleanTitle = title.trim().trimEnd('.', ':', '-', '–', '—')
-        val cleanDesc = description.trim()
-        if (cleanDesc.isEmpty()) {
-            return WhatsNewRepository.trimToConciseHighlight(
-                raw = cleanTitle,
-                maxWords = WhatsNewRepository.MAX_POPUP_WORDS,
-                maxChars = WhatsNewRepository.MAX_POPUP_CHARS
-            )
-        }
-        val combined = "$cleanTitle — $cleanDesc"
-        return if (combined.length <= 76 && combined.split(Regex("\\s+")).size <= WhatsNewRepository.MAX_POPUP_WORDS) {
-            combined
-        } else {
-            WhatsNewRepository.trimToConciseHighlight(
-                raw = cleanTitle,
-                maxWords = WhatsNewRepository.MAX_POPUP_WORDS,
-                maxChars = WhatsNewRepository.MAX_POPUP_CHARS
-            )
-        }
-    }
+    fun toConcisePopupBullet(): String = toChangelogBullet()
 
     /**
-     * Returns a readable full-screen changelog bullet for [ChangelogScreen].
+     * Returns the full, clean changelog bullet formatted as `"Title: Description"` (or `"Title"`)
+     * with zero string clipping or ellipsis truncation.
      */
     fun toChangelogBullet(): String {
-        val cleanTitle = title.trim().trimEnd(':', '-', '–', '—')
-        val cleanDesc = description.trim()
-        val combined = if (cleanDesc.isEmpty()) cleanTitle else "$cleanTitle — $cleanDesc"
-        return WhatsNewRepository.trimToConciseHighlight(
-            raw = combined,
-            maxWords = WhatsNewRepository.MAX_CHANGELOG_WORDS,
-            maxChars = WhatsNewRepository.MAX_CHANGELOG_CHARS
-        )
+        val cleanTitle = WhatsNewRepository.normalizeHighlightText(title)
+            .trimEnd(':', '-', '–', '—')
+            .trim()
+        val cleanDesc = WhatsNewRepository.normalizeHighlightText(description)
+        if (cleanTitle.isEmpty()) return cleanDesc
+        return if (cleanDesc.isEmpty()) cleanTitle else "$cleanTitle: $cleanDesc"
     }
 }
 
@@ -67,24 +59,49 @@ data class VersionReleaseEntry(
 )
 
 /**
- * Instant offline fallback release notes — 5 crisp, single-line highlights so [WhatsNewDialog]
- * and [ChangelogScreen] always render immediately with zero loading delay or empty states.
+ * Instant offline fallback release notes — concise, emoji-free bullets grouped under
+ * `New`, `Improved`, and `Fixed` that naturally fit on 1–2 lines at `12.sp` with zero truncation.
  */
 val defaultFallbackNotes: List<ReleaseNote> = listOf(
     ReleaseNote(
-        title = "Aura Share for instant local Wi-Fi video transfers"
+        title = "Two-Way Aura Share",
+        description = "Send and download Movies over Wi-Fi.",
+        category = ReleaseChangeCategory.NEW
     ),
     ReleaseNote(
-        title = "Scrubbing frame previews across local and HDR videos"
+        title = "Night Mode Audio",
+        description = "Clarify dialogue and soften loud peaks.",
+        category = ReleaseChangeCategory.NEW
     ),
     ReleaseNote(
-        title = "Night Mode Audio with voice boost and volume leveling"
+        title = "Stream History",
+        description = "Save, rename, and pin favorite stream links.",
+        category = ReleaseChangeCategory.NEW
     ),
     ReleaseNote(
-        title = "Refined Liquid Glass UI with adaptive dark and light contrast"
+        title = "Instant File Moving",
+        description = "Zero-copy folder transfers in milliseconds.",
+        category = ReleaseChangeCategory.IMPROVED
     ),
     ReleaseNote(
-        title = "Smarter GitHub update checks and offline release notes"
+        title = "Crisp Seek Previews",
+        description = "Sharp thumbnails for 4K and vertical videos.",
+        category = ReleaseChangeCategory.IMPROVED
+    ),
+    ReleaseNote(
+        title = "Faster Swipe-to-Seek",
+        description = "Expanded horizontal scrub range for movies.",
+        category = ReleaseChangeCategory.IMPROVED
+    ),
+    ReleaseNote(
+        title = "95% Watched Threshold",
+        description = "Accurate watched status and corner checkmark.",
+        category = ReleaseChangeCategory.FIXED
+    ),
+    ReleaseNote(
+        title = "Stale Frame Fix",
+        description = "Smooth scrubbing on 4K HEVC and vertical files.",
+        category = ReleaseChangeCategory.FIXED
     )
 )
 
@@ -135,10 +152,10 @@ class WhatsNewRepository(context: Context) {
 
     /**
      * Synchronously returns cached GitHub notes for [currentVersion] if available, or
-     * [defaultFallbackNotes], capped at [MAX_POPUP_HIGHLIGHTS] (5) for [WhatsNewDialog].
+     * [defaultFallbackNotes] without slicing away categorized highlights.
      */
     fun getInitialNotes(currentVersion: String = BuildConfig.VERSION_NAME): List<ReleaseNote> {
-        return getInitialAllReleaseNotes(currentVersion).take(MAX_POPUP_HIGHLIGHTS)
+        return getInitialAllReleaseNotes(currentVersion)
     }
 
     /**
@@ -152,13 +169,13 @@ class WhatsNewRepository(context: Context) {
 
     /**
      * Fetches release notes from GitHub Releases API (`/releases/tags/v{currentVersion}` with
-     * fallback to `/releases/latest`) on [Dispatchers.IO] with a 5000ms timeout, caches ALL valid
-     * filtered change bullets, and returns up to [MAX_POPUP_HIGHLIGHTS] (5) for [WhatsNewDialog].
+     * fallback to `/releases/latest`) on [Dispatchers.IO] with a 5000ms timeout and caches ALL
+     * valid filtered change bullets for [WhatsNewDialog] and [ChangelogScreen].
      */
     suspend fun fetchLatestReleaseNotes(
         currentVersion: String = BuildConfig.VERSION_NAME
     ): List<ReleaseNote> {
-        return fetchAllReleaseNotes(currentVersion).take(MAX_POPUP_HIGHLIGHTS)
+        return fetchAllReleaseNotes(currentVersion)
     }
 
     /**
@@ -235,7 +252,7 @@ class WhatsNewRepository(context: Context) {
 
         val currentRelease = VersionReleaseEntry(
             version = cleanCurrent,
-            headline = "Aura Share, Frame Preview & Night Mode Audio",
+            headline = "Background Aura Share & Changelog Polish",
             releaseDate = "December 2026",
             highlights = latestHighlightsOverride?.takeIf { it.isNotEmpty() }
                 ?: fallbackCurrentHighlights,
@@ -243,6 +260,19 @@ class WhatsNewRepository(context: Context) {
         )
 
         val pastReleases = listOf(
+            VersionReleaseEntry(
+                version = "3.0.0",
+                headline = "Aura Share, Frame Preview & Night Mode Audio",
+                releaseDate = "December 2026",
+                highlights = listOf(
+                    "Two-Way Aura Share: Send and download Movies over Wi-Fi.",
+                    "Night Mode Audio: Clarify dialogue and soften loud peaks.",
+                    "Instant File Moving: Zero-copy folder transfers in milliseconds.",
+                    "Crisp Seek Previews: Sharp thumbnails for 4K and vertical videos.",
+                    "95% Watched Threshold: Accurate watched status and corner checkmark."
+                ),
+                isCurrent = false
+            ),
             VersionReleaseEntry(
                 version = "2.9.1",
                 headline = "Liquid Glass Polish & 4K Decoder Stability",
@@ -337,10 +367,10 @@ class WhatsNewRepository(context: Context) {
     }
 
     companion object {
-        const val FALLBACK_VERSION_NAME = "3.0.0"
+        const val FALLBACK_VERSION_NAME = "3.0.1"
         private const val PREFS_NAME = "aura_whats_new_prefs"
         const val KEY_LAST_SEEN_CHANGELOG_VERSION = "last_seen_changelog_version"
-        private const val KEY_CACHED_NOTES_PREFIX = "cached_release_notes_v2_"
+        private const val KEY_CACHED_NOTES_PREFIX = "cached_release_notes_v3_"
         private const val NETWORK_TIMEOUT_MS = 5_000
 
         const val MAX_POPUP_HIGHLIGHTS = 5
@@ -356,10 +386,48 @@ class WhatsNewRepository(context: Context) {
             "whats new",
             "changelog",
             "changes",
+            "new features",
             "features",
+            "added",
+            "new",
             "improvements",
+            "improved",
+            "enhancements",
+            "performance",
             "bug fixes",
-            "fixes"
+            "fixes",
+            "fixed",
+            "highlights"
+        )
+
+        private val NEW_SECTION_KEYWORDS = listOf(
+            "new features",
+            "features",
+            "added",
+            "new"
+        )
+
+        private val IMPROVED_SECTION_KEYWORDS = listOf(
+            "improvements",
+            "improved",
+            "enhancements",
+            "enhanced",
+            "performance",
+            "refinements",
+            "ui",
+            "ux",
+            "polish",
+            "updated",
+            "changed"
+        )
+
+        private val FIXED_SECTION_KEYWORDS = listOf(
+            "bug fixes",
+            "bugfixes",
+            "fixes",
+            "fixed",
+            "resolved",
+            "stability"
         )
 
         private val NON_CHANGE_SECTION_KEYWORDS = listOf(
@@ -376,7 +444,9 @@ class WhatsNewRepository(context: Context) {
             "contributors",
             "acknowledgements",
             "verification",
-            "hashes"
+            "hashes",
+            "how to",
+            "upgrade instructions"
         )
 
         private val DISCARD_KEYWORDS = listOf(
@@ -391,11 +461,15 @@ class WhatsNewRepository(context: Context) {
             "virus",
             "signature",
             "checksum",
-            "made their first contribution"
+            "made their first contribution",
+            "welcome to",
+            "unknown sources",
+            "uninstall"
         )
 
         private val HEADING_PREFIX_REGEX = Regex("^#+\\s*")
         private val BOLD_ONLY_HEADER_REGEX = Regex("^\\*\\*[^*]{2,64}\\*\\*:?$")
+        private val NUMBERED_STEP_REGEX = Regex("^\\d+[.)]\\s+")
         private val HORIZONTAL_RULE_REGEX = Regex("^[-*_]{3,}$")
         private val HTML_TAG_REGEX = Regex("</?[a-zA-Z][^>]*>|<!--.*?-->")
         private val MARKDOWN_TABLE_ROW_REGEX = Regex("^\\|.*\\|$|^\\s*:?-{2,}:?\\s*(\\|\\s*:?-{2,}:?\\s*)+$")
@@ -422,10 +496,47 @@ class WhatsNewRepository(context: Context) {
         private val CRITICAL_TAG_REGEX = Regex("\\[critical]", RegexOption.IGNORE_CASE)
         private val WHITESPACE_REGEX = Regex("\\s+")
 
+        private val FIXED_INFERENCE_REGEX = Regex(
+            "(?i)(^|\\b)(fix(ed|es|ing)?|resolv(e|ed)|bug(s)?|crash(es|ing)?|blurry|stale|falsely|prevent(s|ed)?|repair(ed)?|patch(ed)?|correct(ed)?|no longer)(\\b|$)"
+        )
+        private val NEW_INFERENCE_REGEX = Regex(
+            "(?i)(^|\\b)(add(ed|s)?|new|introduc(e|ed|ing)|support for|built-in|two-way|hybrid|launch(ed)?|enable(d)?)(\\b|$)"
+        )
+
         /**
          * Compatibility alias delegating to [parseGitHubReleaseChanges].
          */
         fun parseMarkdownBody(rawBody: String): List<ReleaseNote> = parseGitHubReleaseChanges(rawBody)
+
+        /**
+         * Groups a list of [ReleaseNote] entries into clean, non-empty categorized sections
+         * ordered as `New`, `Improved`, and `Fixed`.
+         */
+        fun groupNotesByCategory(notes: List<ReleaseNote>): List<CategorizedReleaseSection> {
+            val source = notes.ifEmpty { defaultFallbackNotes }
+            val orderedCategories = listOf(
+                ReleaseChangeCategory.NEW,
+                ReleaseChangeCategory.IMPROVED,
+                ReleaseChangeCategory.FIXED
+            )
+            return orderedCategories.mapNotNull { category ->
+                val items = source
+                    .filter { it.category == category }
+                    .map { it.toChangelogBullet() }
+                    .filter { it.isNotBlank() }
+                if (items.isEmpty()) null else CategorizedReleaseSection(category = category, items = items)
+            }
+        }
+
+        /**
+         * Parses a GitHub Release Markdown `body` string into clean, emoji-free categorized
+         * sections (`New`, `Improved`, `Fixed`), returning ONLY non-empty categories and falling
+         * back cleanly to [defaultFallbackNotes] when zero valid change bullets are extracted.
+         */
+        fun parseCategorizedReleaseChanges(rawBody: String): List<CategorizedReleaseSection> {
+            val parsed = parseGitHubReleaseChanges(rawBody).ifEmpty { defaultFallbackNotes }
+            return groupNotesByCategory(parsed)
+        }
 
         /**
          * Intelligently parses a GitHub Release Markdown `body` string into ONLY actual feature and
@@ -433,10 +544,10 @@ class WhatsNewRepository(context: Context) {
          * - Focuses on changelog sections when present and stops on non-change sections
          *   (`installation`, `download`, `checksums`, `sha256`, `requirements`, `notes`, `credits`,
          *   `contributors`).
-         * - Extracts ONLY bullet lines starting with `- `, `* `, or `• `.
-         * - Strictly discards URLs, checksums, APK/download/install notes, HTML, tables, and
-         *   boilerplate metadata.
-         * - Strips markdown formatting and trailing GitHub PR/commit/author references.
+         * - Extracts ONLY bullet lines starting with `- `, `* `, or `• ` (skipping intro paragraphs,
+         *   horizontal rules `---`, headers `## ...`, numbered install steps, HTML, and tables).
+         * - Strips emojis, backticks, markdown formatting, and trailing GitHub PR/commit/author
+         *   references, and classifies each item into `New`, `Improved`, or `Fixed`.
          */
         fun parseGitHubReleaseChanges(rawBody: String): List<ReleaseNote> {
             if (rawBody.isBlank()) return emptyList()
@@ -447,6 +558,7 @@ class WhatsNewRepository(context: Context) {
             }
 
             var inAllowedSection = !hasExplicitChangeSection
+            var currentSectionCategory: ReleaseChangeCategory? = null
             var insideCodeFence = false
             val results = mutableListOf<ReleaseNote>()
             val seenKeys = mutableSetOf<String>()
@@ -461,6 +573,7 @@ class WhatsNewRepository(context: Context) {
                 if (insideCodeFence || trimmed.isEmpty()) continue
                 if (HORIZONTAL_RULE_REGEX.matches(trimmed)) continue
                 if (trimmed.startsWith(">")) continue
+                if (NUMBERED_STEP_REGEX.containsMatchIn(trimmed)) continue
                 if (MARKDOWN_TABLE_ROW_REGEX.matches(trimmed)) continue
                 if (trimmed.startsWith("<") && HTML_TAG_REGEX.containsMatchIn(trimmed)) continue
 
@@ -468,8 +581,14 @@ class WhatsNewRepository(context: Context) {
                 val normalizedHeader = extractNormalizedHeader(trimmed)
                 if (normalizedHeader != null) {
                     when {
-                        isChangeSectionHeader(normalizedHeader) -> inAllowedSection = true
-                        isNonChangeSectionHeader(normalizedHeader) -> inAllowedSection = false
+                        isNonChangeSectionHeader(normalizedHeader) -> {
+                            inAllowedSection = false
+                            currentSectionCategory = null
+                        }
+                        isChangeSectionHeader(normalizedHeader) -> {
+                            inAllowedSection = true
+                            currentSectionCategory = resolveSectionCategory(normalizedHeader)
+                        }
                         // Unrecognized subheading: preserve current section state
                     }
                     continue
@@ -503,7 +622,14 @@ class WhatsNewRepository(context: Context) {
                 val formatted = formatValidChangeLine(cleaned) ?: continue
                 val dedupeKey = formatted.lowercase()
                 if (seenKeys.add(dedupeKey)) {
-                    results.add(ReleaseNote(title = formatted, description = ""))
+                    val category = currentSectionCategory ?: inferCategoryFromBullet(formatted)
+                    results.add(
+                        ReleaseNote(
+                            title = formatted,
+                            description = "",
+                            category = category
+                        )
+                    )
                 }
             }
 
@@ -525,7 +651,7 @@ class WhatsNewRepository(context: Context) {
                 BOLD_ONLY_HEADER_REGEX.matches(trimmedLine) -> trimmedLine
                 else -> return null
             }
-            val normalized = rawHeader
+            val normalized = stripEmojis(rawHeader)
                 .replace("**", "")
                 .replace("__", "")
                 .replace("’", "'")
@@ -537,20 +663,57 @@ class WhatsNewRepository(context: Context) {
             return normalized.takeIf { it.isNotEmpty() }
         }
 
+        private fun containsWholeWordPhrase(text: String, phrase: String): Boolean {
+            if (text == phrase) return true
+            val idx = text.indexOf(phrase)
+            if (idx < 0) return false
+            val startOk = idx == 0 || !text[idx - 1].isLetterOrDigit()
+            val endIdx = idx + phrase.length
+            val endOk = endIdx == text.length || !text[endIdx].isLetterOrDigit()
+            return startOk && endOk
+        }
+
         private fun isChangeSectionHeader(normalizedHeader: String): Boolean {
             if (normalizedHeader.contains("full changelog")) return false
+            if (normalizedHeader.startsWith("welcome")) return false
+            if (isNonChangeSectionHeader(normalizedHeader)) return false
             return CHANGE_SECTION_KEYWORDS.any { keyword ->
-                normalizedHeader == keyword || normalizedHeader.contains(keyword)
+                containsWholeWordPhrase(normalizedHeader, keyword)
+            }
+        }
+
+        private fun resolveSectionCategory(normalizedHeader: String): ReleaseChangeCategory? {
+            if (normalizedHeader.contains("what's changed") ||
+                normalizedHeader.contains("whats changed") ||
+                normalizedHeader.contains("what's new") ||
+                normalizedHeader.contains("whats new") ||
+                normalizedHeader == "changelog" ||
+                normalizedHeader == "changes" ||
+                normalizedHeader == "highlights"
+            ) {
+                return null
+            }
+            return when {
+                FIXED_SECTION_KEYWORDS.any { containsWholeWordPhrase(normalizedHeader, it) } -> ReleaseChangeCategory.FIXED
+                NEW_SECTION_KEYWORDS.any { containsWholeWordPhrase(normalizedHeader, it) } -> ReleaseChangeCategory.NEW
+                IMPROVED_SECTION_KEYWORDS.any { containsWholeWordPhrase(normalizedHeader, it) } -> ReleaseChangeCategory.IMPROVED
+                else -> null
+            }
+        }
+
+        private fun inferCategoryFromBullet(bulletText: String): ReleaseChangeCategory {
+            return when {
+                FIXED_INFERENCE_REGEX.containsMatchIn(bulletText) -> ReleaseChangeCategory.FIXED
+                NEW_INFERENCE_REGEX.containsMatchIn(bulletText) -> ReleaseChangeCategory.NEW
+                else -> ReleaseChangeCategory.IMPROVED
             }
         }
 
         private fun isNonChangeSectionHeader(normalizedHeader: String): Boolean {
             if (normalizedHeader.contains("release notes")) return false
+            if (normalizedHeader.startsWith("welcome")) return true
             return NON_CHANGE_SECTION_KEYWORDS.any { keyword ->
-                normalizedHeader == keyword ||
-                    normalizedHeader.contains(" $keyword") ||
-                    normalizedHeader.startsWith("$keyword ") ||
-                    normalizedHeader.contains(keyword)
+                containsWholeWordPhrase(normalizedHeader, keyword)
             }
         }
 
@@ -588,7 +751,7 @@ class WhatsNewRepository(context: Context) {
         }
 
         private fun formatValidChangeLine(line: String): String? {
-            val withoutCritical = line.replace(CRITICAL_TAG_REGEX, "").trim()
+            val withoutCritical = stripEmojis(line).replace(CRITICAL_TAG_REGEX, "").trim()
 
             val boldMatch = BOLD_LEAD_REGEX.matchEntire(withoutCritical)
             val combined = if (boldMatch != null) {
@@ -597,7 +760,7 @@ class WhatsNewRepository(context: Context) {
                 val rest = sanitizeMarkdownTokens(boldMatch.groupValues[2])
                     .trimStart(':', '-', '–', '—', ' ')
                 when {
-                    lead.isNotEmpty() && rest.isNotEmpty() -> "$lead — $rest"
+                    lead.isNotEmpty() && rest.isNotEmpty() -> "$lead: $rest"
                     lead.isNotEmpty() -> lead
                     else -> rest
                 }
@@ -605,52 +768,34 @@ class WhatsNewRepository(context: Context) {
                 sanitizeMarkdownTokens(withoutCritical)
             }
 
-            val trimmed = trimToConciseHighlight(
-                raw = combined,
-                maxWords = MAX_CHANGELOG_WORDS,
-                maxChars = MAX_CHANGELOG_CHARS
-            )
+            val normalized = normalizeHighlightText(combined)
 
             // Ensure meaningful human-readable change text remains
-            if (trimmed.length < 4 || trimmed.count { it.isLetter() } < 3) {
+            if (normalized.length < 4 || normalized.count { it.isLetter() } < 3) {
                 return null
             }
-            return trimmed
+            return normalized
         }
 
         /**
-         * Collapses whitespace, trims gracefully to a readable highlight length at word boundaries
-         * without mid-word cuts.
+         * Strips emojis and collapses extra whitespace without any word or character slicing.
          */
+        internal fun normalizeHighlightText(raw: String): String {
+            return stripEmojis(raw).replace(WHITESPACE_REGEX, " ").trim()
+        }
+
+        /**
+         * Kept for binary/source compatibility; normalizes text cleanly with zero string slicing.
+         */
+        @Suppress("UNUSED_PARAMETER")
         internal fun trimToConciseHighlight(
             raw: String,
             maxWords: Int = MAX_POPUP_WORDS,
             maxChars: Int = MAX_POPUP_CHARS
-        ): String {
-            val normalized = raw.replace(WHITESPACE_REGEX, " ").trim()
-            if (normalized.isEmpty()) return ""
-
-            val firstSentence = normalized.substringBefore(". ").trimEnd('.', ' ')
-            val words = firstSentence.split(' ').filter { it.isNotBlank() }
-
-            var trimmed = if (words.size > maxWords) {
-                words.take(maxWords).joinToString(" ").trimEnd(',', ';', ':', '-', '–', '—')
-            } else {
-                firstSentence
-            }
-
-            if (trimmed.length > maxChars) {
-                val cut = trimmed.take(maxChars)
-                val lastSpace = cut.lastIndexOf(' ')
-                trimmed = (if (lastSpace > 24) cut.substring(0, lastSpace) else cut)
-                    .trimEnd(',', ';', ':', '-', '–', '—', '.')
-            }
-
-            return trimmed
-        }
+        ): String = normalizeHighlightText(raw)
 
         private fun sanitizeMarkdownTokens(text: String): String {
-            return text
+            return stripEmojis(text)
                 .replace("**", "")
                 .replace("__", "")
                 .replace("`", "")
@@ -658,8 +803,35 @@ class WhatsNewRepository(context: Context) {
                 .replace(HEADING_PREFIX_REGEX, "")
                 .replace(WHITESPACE_REGEX, " ")
                 .trim()
-                .trimStart('-', '*', '•', '#', ' ')
+                .trimStart('-', '*', '•', '#', ':', ' ')
                 .trim()
+        }
+
+        internal fun stripEmojis(text: String): String {
+            if (text.isEmpty()) return text
+            val sb = StringBuilder(text.length)
+            var i = 0
+            while (i < text.length) {
+                val cp = text.codePointAt(i)
+                val charCount = Character.charCount(cp)
+                if (!isEmojiCodePoint(cp)) {
+                    sb.appendCodePoint(cp)
+                }
+                i += charCount
+            }
+            return sb.toString()
+        }
+
+        private fun isEmojiCodePoint(cp: Int): Boolean {
+            return cp == 0x200D ||
+                cp == 0xFE0E ||
+                cp == 0xFE0F ||
+                cp == 0x20E3 ||
+                cp in 0x1F000..0x1FAFF ||
+                cp in 0x2600..0x27BF ||
+                cp in 0x2300..0x23FF ||
+                cp in 0x2B00..0x2BFF ||
+                cp in 0x1F1E6..0x1F1FF
         }
 
         internal fun serializeNotesJson(notes: List<ReleaseNote>): String {
@@ -668,6 +840,7 @@ class WhatsNewRepository(context: Context) {
                 val obj = JSONObject().apply {
                     put("title", note.title)
                     put("description", note.description)
+                    put("category", note.category.name)
                 }
                 array.put(obj)
             }
@@ -682,8 +855,12 @@ class WhatsNewRepository(context: Context) {
                         val obj = array.optJSONObject(i) ?: continue
                         val title = obj.optString("title", "").trim()
                         val description = obj.optString("description", "").trim()
+                        val categoryName = obj.optString("category", "")
+                        val category = ReleaseChangeCategory.entries
+                            .firstOrNull { it.name.equals(categoryName, ignoreCase = true) }
+                            ?: inferCategoryFromBullet(title)
                         if (title.isNotEmpty()) {
-                            add(ReleaseNote(title = title, description = description))
+                            add(ReleaseNote(title = title, description = description, category = category))
                         }
                     }
                 }

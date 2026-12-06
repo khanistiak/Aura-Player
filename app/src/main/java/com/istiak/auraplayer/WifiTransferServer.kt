@@ -5,8 +5,10 @@ import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
+import android.os.PowerManager
 import android.provider.MediaStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,13 +35,13 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
-import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 
 enum class WifiTransferServerStatus {
+    STOPPED,
     STARTING,
     ACTIVE,
     NO_WIFI,
@@ -83,7 +85,7 @@ data class SandboxedMovieEntry(
 }
 
 data class WifiTransferUiState(
-    val status: WifiTransferServerStatus = WifiTransferServerStatus.STARTING,
+    val status: WifiTransferServerStatus = WifiTransferServerStatus.STOPPED,
     val ipAddress: String? = null,
     val port: Int = 0,
     val serverUrl: String = "",
@@ -100,9 +102,10 @@ data class WifiTransferUiState(
  *   / `MediaStore.Video.Media` filtered to `RELATIVE_PATH LIKE 'Movies%'`). Never exposes `DCIM`,
  *   `Download`, root storage, hidden dot-folders, or `.private` vault.
  * - Supports `GET /` (Two-Way responsive HTML5 UI), `GET /api/movies` (live sandboxed list),
- *   `GET /download?file=<encodedRelativePath>` (8MB chunked streaming + HTTP `Range` / `206`),
+ *   `GET /download?file=<encodedRelativePath>` (chunked streaming + HTTP `Range` / `206`),
  *   and `POST /upload` (chunked multipart streaming into `Movies/Aura Player/`).
- * - Runs ONLY while [WifiTransferSheet] is open and immediately closes the socket on dispose.
+ * - Runs while [WifiTransferSheet] is open (including when the display turns off, protected by
+ *   `PARTIAL_WAKE_LOCK` + `WifiLock`) and stops only when explicitly closed by the user.
  */
 class WifiTransferServer(
     private val context: Context
@@ -117,10 +120,21 @@ class WifiTransferServer(
     private var serverSocket: ServerSocket? = null
     @Volatile
     private var serverScope: CoroutineScope? = null
+    @Volatile
+    private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile
+    private var wifiLock: WifiManager.WifiLock? = null
     private val activeClientSockets = java.util.Collections.synchronizedSet(mutableSetOf<Socket>())
 
-    fun start() {
-        stop()
+    fun start(forceRestart: Boolean = false) {
+        // Keep active server & ongoing transfers intact across screen lock / sheet recomposition
+        if (!forceRestart && isRunning.get() && serverSocket?.isClosed == false) {
+            acquireTransferLocks()
+            return
+        }
+
+        stop(clearSessionHistory = false)
+        acquireTransferLocks()
         _uiState.update {
             it.copy(
                 status = WifiTransferServerStatus.STARTING,
@@ -141,6 +155,7 @@ class WifiTransferServer(
             val localIp = detectLocalWifiIpv4Address()
             if (localIp.isNullOrBlank()) {
                 isRunning.set(false)
+                releaseTransferLocks()
                 _uiState.update {
                     it.copy(
                         status = WifiTransferServerStatus.NO_WIFI,
@@ -156,6 +171,7 @@ class WifiTransferServer(
             val boundSocket = openServerSocketSafely()
             if (boundSocket == null) {
                 isRunning.set(false)
+                releaseTransferLocks()
                 _uiState.update {
                     it.copy(
                         status = WifiTransferServerStatus.ERROR,
@@ -204,8 +220,9 @@ class WifiTransferServer(
         }
     }
 
-    fun stop() {
+    fun stop(clearSessionHistory: Boolean = true) {
         isRunning.set(false)
+        releaseTransferLocks()
         runCatching { serverSocket?.close() }
         serverSocket = null
         synchronized(activeClientSockets) {
@@ -216,6 +233,71 @@ class WifiTransferServer(
         }
         serverScope?.cancel()
         serverScope = null
+        _uiState.update {
+            it.copy(
+                status = WifiTransferServerStatus.STOPPED,
+                ipAddress = null,
+                port = 0,
+                serverUrl = "",
+                activeUploadName = null,
+                activeUploadBytes = 0L,
+                errorMessage = null,
+                receivedFiles = if (clearSessionHistory) emptyList() else it.receivedFiles
+            )
+        }
+    }
+
+    private fun acquireTransferLocks() {
+        runCatching {
+            val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (powerManager != null) {
+                val lock = wakeLock ?: powerManager.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    WAKE_LOCK_TAG
+                ).apply {
+                    setReferenceCounted(false)
+                }.also { wakeLock = it }
+                if (!lock.isHeld) {
+                    lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+                }
+            }
+        }
+        runCatching {
+            val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wifiManager != null) {
+                val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                val lock = wifiLock ?: wifiManager.createWifiLock(lockMode, WIFI_LOCK_TAG).apply {
+                    setReferenceCounted(false)
+                }.also { wifiLock = it }
+                if (!lock.isHeld) {
+                    lock.acquire()
+                }
+            }
+        }
+    }
+
+    private fun releaseTransferLocks() {
+        runCatching {
+            wakeLock?.let { lock ->
+                if (lock.isHeld) {
+                    lock.release()
+                }
+            }
+        }
+        wakeLock = null
+        runCatching {
+            wifiLock?.let { lock ->
+                if (lock.isHeld) {
+                    lock.release()
+                }
+            }
+        }
+        wifiLock = null
     }
 
     private fun openServerSocketSafely(): ServerSocket? {
@@ -245,6 +327,7 @@ class WifiTransferServer(
 
     private fun handleClient(socket: Socket) {
         socket.soTimeout = 60_000
+        runCatching { socket.tcpNoDelay = true }
         val input = socket.getInputStream()
         val output = socket.getOutputStream()
 
@@ -287,7 +370,7 @@ class WifiTransferServer(
 
         when {
             method == "OPTIONS" -> {
-                writeSimpleResponse(output, 204, "No Content", "text/plain", "")
+                writeOptionsPreflightResponse(output)
             }
             method == "GET" && (path == "/" || path == "/index.html") -> {
                 val html = buildTwoWayTransferPageHtml()
@@ -345,8 +428,8 @@ class WifiTransferServer(
      * - Validates canonical path confinement strictly within `Movies` (`canonicalPath.startsWith(moviesRoot.canonicalPath + File.separator)`),
      *   `!canonicalFile.isHidden`, and `!canonicalPath.contains("/.")`, returning `HTTP 403 Forbidden`
      *   for any path traversal or access outside `Movies`.
-     * - Streams using an 8MB buffer with `Content-Disposition: attachment` and HTTP `Range`
-     *   (`206 Partial Content`) resume support.
+     * - Streams in chunks with RFC-compliant `Content-Disposition: attachment`, Chrome CORS/PNA
+     *   headers, and HTTP `Range` (`206 Partial Content`) resume support.
      */
     private fun handleDownloadRequest(
         rawPath: String,
@@ -405,8 +488,10 @@ class WifiTransferServer(
         if (parsedRange == null) {
             val headerBytes = buildString {
                 append("HTTP/1.1 416 Range Not Satisfiable\r\n")
+                appendCorsAndPnaHeaders(this)
                 append("Content-Range: bytes */").append(fileLength).append("\r\n")
                 append("Content-Length: 0\r\n")
+                append("X-Content-Type-Options: nosniff\r\n")
                 append("Connection: close\r\n\r\n")
             }.toByteArray(Charsets.ISO_8859_1)
             runCatching {
@@ -416,42 +501,43 @@ class WifiTransferServer(
             return
         }
 
-        val contentLength = if (fileLength == 0L) 0L else (parsedRange.end - parsedRange.start + 1L)
-        val safeDownloadName = sanitizeHeaderFilename(canonicalFile.name)
-        val encodedDownloadName = runCatching {
-            URLEncoder.encode(safeDownloadName, "UTF-8").replace("+", "%20")
-        }.getOrDefault(safeDownloadName)
-        val mimeType = resolveVideoMimeType(canonicalFile.name, "")
+        val exactByteCountToSend = if (fileLength == 0L) 0L else (parsedRange.end - parsedRange.start + 1L)
+        val safeUtf8Name = sanitizeHeaderFilename(canonicalFile.name)
+        val safeAsciiName = sanitizeAsciiHeaderFilename(safeUtf8Name)
+        val rfc5987EncodedName = encodeRfc5987Filename(safeUtf8Name)
 
         val statusCode = if (parsedRange.isPartial) 206 else 200
         val statusText = if (parsedRange.isPartial) "Partial Content" else "OK"
 
         val responseHeader = buildString {
             append("HTTP/1.1 ").append(statusCode).append(' ').append(statusText).append("\r\n")
-            append("Content-Type: ").append(mimeType).append("\r\n")
-            append("Content-Length: ").append(contentLength).append("\r\n")
+            appendCorsAndPnaHeaders(this)
+            append("Content-Type: application/octet-stream\r\n")
+            append("Content-Length: ").append(exactByteCountToSend).append("\r\n")
             append("Accept-Ranges: bytes\r\n")
-            append("Content-Disposition: attachment; filename=\"").append(safeDownloadName)
-                .append("\"; filename*=UTF-8''").append(encodedDownloadName).append("\r\n")
+            append("Content-Disposition: attachment; filename=\"").append(safeAsciiName)
+                .append("\"; filename*=UTF-8''").append(rfc5987EncodedName).append("\r\n")
             if (parsedRange.isPartial) {
                 append("Content-Range: bytes ").append(parsedRange.start)
                     .append('-').append(parsedRange.end)
                     .append('/').append(fileLength).append("\r\n")
             }
+            append("X-Content-Type-Options: nosniff\r\n")
             append("Cache-Control: no-store\r\n")
             append("Connection: close\r\n\r\n")
         }.toByteArray(Charsets.ISO_8859_1)
 
         runCatching {
+            // Flush HTTP headers immediately so Chrome registers the download bar right away
             output.write(responseHeader)
             output.flush()
 
-            if (headOnly || contentLength <= 0L) return@runCatching
+            if (headOnly || exactByteCountToSend <= 0L) return@runCatching
 
             if (directReadable) {
                 RandomAccessFile(canonicalFile, "r").use { raf ->
                     raf.seek(parsedRange.start)
-                    streamRangeFromRandomAccessFile(raf, output, contentLength)
+                    streamRangeFromRandomAccessFile(raf, output, exactByteCountToSend)
                 }
             } else if (fallbackMediaUri != null) {
                 appContext.contentResolver.openFileDescriptor(fallbackMediaUri, "r")?.use { pfd ->
@@ -459,7 +545,7 @@ class WifiTransferServer(
                         if (parsedRange.start > 0L) {
                             fis.channel.position(parsedRange.start)
                         }
-                        streamRangeFromInputStream(fis, output, contentLength)
+                        streamRangeFromInputStream(fis, output, exactByteCountToSend)
                     }
                 }
             }
@@ -1087,6 +1173,27 @@ class WifiTransferServer(
         return File(directory, "${System.currentTimeMillis()}_$desiredName")
     }
 
+    private fun appendCorsAndPnaHeaders(sb: StringBuilder) {
+        sb.append("Access-Control-Allow-Origin: *\r\n")
+        sb.append("Access-Control-Allow-Private-Network: true\r\n")
+        sb.append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+        sb.append("Access-Control-Allow-Headers: *\r\n")
+    }
+
+    private fun writeOptionsPreflightResponse(output: OutputStream) {
+        runCatching {
+            val header = buildString {
+                append("HTTP/1.1 204 No Content\r\n")
+                appendCorsAndPnaHeaders(this)
+                append("Content-Length: 0\r\n")
+                append("X-Content-Type-Options: nosniff\r\n")
+                append("Connection: close\r\n\r\n")
+            }.toByteArray(Charsets.ISO_8859_1)
+            output.write(header)
+            output.flush()
+        }
+    }
+
     private fun writeSimpleResponse(
         output: OutputStream,
         code: Int,
@@ -1098,6 +1205,7 @@ class WifiTransferServer(
             val bodyBytes = body.toByteArray(Charsets.UTF_8)
             val header = buildString {
                 append("HTTP/1.1 ").append(code).append(' ').append(statusText).append("\r\n")
+                appendCorsAndPnaHeaders(this)
                 append("Content-Type: ").append(contentType).append("\r\n")
                 append("Content-Length: ").append(bodyBytes.size).append("\r\n")
                 append("X-Content-Type-Options: nosniff\r\n")
@@ -1432,8 +1540,9 @@ async function loadMovies() {
 
       const dlLink = document.createElement('a');
       dlLink.className = 'btn-dl';
-      dlLink.href = '/download?file=' + encodeURIComponent(item.relativePath);
+      dlLink.setAttribute('href', '/download?file=' + encodeURIComponent(item.relativePath || ''));
       dlLink.setAttribute('download', item.name || 'video.mp4');
+      dlLink.rel = 'noopener';
       dlLink.textContent = 'Download';
 
       card.appendChild(info);
@@ -1452,7 +1561,21 @@ loadMovies();
     """.trimIndent()
 
     companion object {
-        private const val DOWNLOAD_CHUNK_BUFFER_BYTES = 8 * 1024 * 1024
+        private const val DOWNLOAD_CHUNK_BUFFER_BYTES = 512 * 1024
+        private const val WAKE_LOCK_TAG = "AuraPlayer:AuraShareWakeLock"
+        private const val WIFI_LOCK_TAG = "AuraPlayer:AuraShareWifiLock"
+        private const val WAKE_LOCK_TIMEOUT_MS = 60L * 60L * 1000L
+
+        @Volatile
+        private var sharedInstance: WifiTransferServer? = null
+
+        fun getSharedInstance(context: Context): WifiTransferServer {
+            return sharedInstance ?: synchronized(this) {
+                sharedInstance ?: WifiTransferServer(context.applicationContext).also {
+                    sharedInstance = it
+                }
+            }
+        }
 
         private val ALLOWED_VIDEO_EXTENSIONS = setOf(
             "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "flv", "3gp", "wmv", "mpg", "mpeg"
@@ -1558,8 +1681,53 @@ private fun parseHttpByteRange(rangeHeader: String, fileLength: Long): HttpByteR
 }
 
 private fun sanitizeHeaderFilename(raw: String): String {
-    val cleaned = raw.replace(Regex("""[\r\n"\\/\u0000-\u001F]"""), "_").trim()
+    val cleaned = raw.replace(Regex("""[\r\n"\\/\u0000-\u001F\u007F]"""), "_").trim()
     return cleaned.ifBlank { "video.mp4" }
+}
+
+/**
+ * Produces a strictly printable ASCII filename safe for the legacy `filename="..."` parameter
+ * of RFC 6266 `Content-Disposition` (eliminating non-ASCII, quotes, semicolons, and controls).
+ */
+private fun sanitizeAsciiHeaderFilename(raw: String): String {
+    val sb = StringBuilder(raw.length)
+    for (ch in raw) {
+        val code = ch.code
+        val isSafeAscii = code in 0x20..0x7E &&
+            ch != '"' &&
+            ch != '\\' &&
+            ch != '/' &&
+            ch != ';'
+        sb.append(if (isSafeAscii) ch else '_')
+    }
+    return sb.toString().trim().ifBlank { "video.mp4" }
+}
+
+/**
+ * Strict RFC 5987 percent-encoding for `filename*=UTF-8''...` so filenames with spaces, brackets,
+ * parentheses, or Unicode characters download cleanly in Google Chrome.
+ */
+private fun encodeRfc5987Filename(raw: String): String {
+    val bytes = raw.toByteArray(Charsets.UTF_8)
+    val hex = "0123456789ABCDEF"
+    val sb = StringBuilder(bytes.size * 2)
+    for (b in bytes) {
+        val v = b.toInt() and 0xFF
+        val isAttrChar = (v in 'A'.code..'Z'.code) ||
+            (v in 'a'.code..'z'.code) ||
+            (v in '0'.code..'9'.code) ||
+            v == '!'.code || v == '#'.code || v == '$'.code || v == '&'.code ||
+            v == '+'.code || v == '-'.code || v == '.'.code || v == '^'.code ||
+            v == '_'.code || v == '`'.code || v == '|'.code || v == '~'.code
+        if (isAttrChar) {
+            sb.append(v.toChar())
+        } else {
+            sb.append('%')
+            sb.append(hex[v ushr 4])
+            sb.append(hex[v and 0x0F])
+        }
+    }
+    return sb.toString()
 }
 
 private data class BoundaryStreamResult(

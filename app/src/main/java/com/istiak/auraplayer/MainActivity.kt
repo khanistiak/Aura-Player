@@ -319,6 +319,7 @@ class MainActivity : FragmentActivity() {
     private var isActivelyPlayingVideo: Boolean = false
     private var pipAspectRatio: Rational = Rational(16, 9)
     private val showUpdateSheetRequestState = mutableStateOf(false)
+    private val showAuraShareRequestState = mutableStateOf(false)
     private val incomingVideoRequestState = mutableStateOf<IncomingVideoRequest?>(null)
     private var playerVolumeKeyHandler: ((KeyEvent) -> Boolean)? = null
 
@@ -365,6 +366,11 @@ class MainActivity : FragmentActivity() {
             showUpdateSheetRequestState.value = true
             incomingIntent.removeExtra(EXTRA_SHOW_UPDATE_DIALOG)
             incomingIntent.removeExtra(EXTRA_SHOW_UPDATE_SHEET)
+        }
+
+        if (incomingIntent.getBooleanExtra(AuraShareService.EXTRA_OPEN_AURA_SHARE, false)) {
+            showAuraShareRequestState.value = true
+            incomingIntent.removeExtra(AuraShareService.EXTRA_OPEN_AURA_SHARE)
         }
 
         val sharedUris = extractIncomingVideoUris(incomingIntent)
@@ -424,6 +430,7 @@ class MainActivity : FragmentActivity() {
             }
             val liveGlassConfig = optimisticGlassConfig ?: persistedGlassConfig
             val openUpdateSheetFromNotification by showUpdateSheetRequestState
+            val openAuraShareFromNotification by showAuraShareRequestState
             val incomingVideoRequest by incomingVideoRequestState
 
             val useDarkTheme = when (settings.themeMode) {
@@ -464,6 +471,10 @@ class MainActivity : FragmentActivity() {
                         onConsumeUpdateSheetNotificationIntent = {
                             showUpdateSheetRequestState.value = false
                         },
+                        openAuraShareFromNotification = openAuraShareFromNotification,
+                        onConsumeAuraShareNotificationIntent = {
+                            showAuraShareRequestState.value = false
+                        },
                         onUpdatePipState = { activeForPip, ratio ->
                             isActivelyPlayingVideo = activeForPip
                             pipAspectRatio = ratio
@@ -488,6 +499,8 @@ fun AuraPlayerApp(
     onConsumeIncomingVideoRequest: () -> Unit = {},
     openUpdateSheetFromNotification: Boolean = false,
     onConsumeUpdateSheetNotificationIntent: () -> Unit = {},
+    openAuraShareFromNotification: Boolean = false,
+    onConsumeAuraShareNotificationIntent: () -> Unit = {},
     onUpdatePipState: (Boolean, Rational) -> Unit = { _, _ -> }
 ) {
     val palette = LocalExtendedPalette.current
@@ -561,6 +574,12 @@ fun AuraPlayerApp(
     var showSortOptionsSheet by rememberSaveable { mutableStateOf(false) }
     var showNetworkStreamDialog by rememberSaveable { mutableStateOf(false) }
     var showWifiTransferSheet by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(openAuraShareFromNotification) {
+        if (openAuraShareFromNotification) {
+            showWifiTransferSheet = true
+            onConsumeAuraShareNotificationIntent()
+        }
+    }
     var overlayScreen by rememberSaveable { mutableStateOf(ActiveOverlayScreen.NONE) }
     var settingsReturnScreen by rememberSaveable { mutableStateOf(ActiveOverlayScreen.NONE) }
     var privateFolderReturnScreen by rememberSaveable { mutableStateOf(ActiveOverlayScreen.SETTINGS) }
@@ -2988,15 +3007,18 @@ fun AuraPlayerApp(
                 onDismiss = {
                     showWifiTransferSheet = false
                     refreshAllVideos(autoSeedIfEmpty = false)
-                    coroutineScope.launch {
-                        snackbarHostState.currentSnackbarData?.dismiss()
-                        snackbarHostState.showSnackbar("Wi-Fi Transfer server stopped")
-                    }
                 },
                 onPlayReceivedVideo = { video ->
                     showWifiTransferSheet = false
                     refreshAllVideos(autoSeedIfEmpty = false)
                     launchPlayer(video, listOf(video) + allVideos, forceResumeOnStart = false)
+                },
+                onServerStopped = {
+                    refreshAllVideos(autoSeedIfEmpty = false)
+                    coroutineScope.launch {
+                        snackbarHostState.currentSnackbarData?.dismiss()
+                        snackbarHostState.showSnackbar("Wi-Fi Transfer server stopped")
+                    }
                 }
             )
         }

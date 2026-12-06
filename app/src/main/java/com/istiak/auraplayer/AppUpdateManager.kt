@@ -51,7 +51,8 @@ data class ReleaseUpdateInfo(
     val apkFileName: String,
     val apkSizeBytes: Long,
     val formattedSize: String,
-    val htmlReleaseUrl: String = ""
+    val htmlReleaseUrl: String = "",
+    val categorizedChanges: List<CategorizedReleaseSection> = emptyList()
 ) {
     val cleanVersion: String
         get() = version
@@ -64,6 +65,12 @@ data class ReleaseUpdateInfo(
 
     val formattedApkSize: String
         get() = formattedSize
+
+    fun resolveCategorizedChanges(): List<CategorizedReleaseSection> {
+        return categorizedChanges.ifEmpty {
+            WhatsNewRepository.parseCategorizedReleaseChanges(body)
+        }
+    }
 }
 
 sealed class UpdateCheckResult {
@@ -448,30 +455,21 @@ class AppUpdateManager(context: Context) {
         }
 
         /**
-         * Extracts clean bulleted highlight lines from raw Markdown `body`.
+         * Extracts clean bulleted highlight lines from raw GitHub Markdown `body` by reusing the
+         * smart [WhatsNewRepository.parseGitHubReleaseChanges] parser (strictly stripping intro
+         * paragraphs, horizontal dividers, headers, emojis, backticks, URLs, and install steps).
          */
         fun parseChangelogHighlights(rawBody: String): List<String> {
-            val cleanedLines = rawBody.lines()
-                .map { line ->
-                    line.trim()
-                        .removePrefix("- ")
-                        .removePrefix("* ")
-                        .removePrefix("• ")
-                        .replace(Regex("^#+\\s*"), "")
-                        .replace(Regex("\\[critical\\]", RegexOption.IGNORE_CASE), "")
-                        .replace("**", "")
-                        .trim()
-                }
+            val cleanedLines = WhatsNewRepository.parseGitHubReleaseChanges(rawBody)
+                .map { it.toChangelogBullet() }
                 .filter { it.isNotBlank() }
 
             return if (cleanedLines.isNotEmpty()) {
                 cleanedLines
             } else {
-                listOf(
-                    "Improved 4K & 10-bit HEVC hardware decoder stability",
-                    "Refined Liquid Glass UI and folder browsing performance",
-                    "General bug fixes and playback enhancements"
-                )
+                defaultFallbackNotes
+                    .map { it.toChangelogBullet() }
+                    .filter { it.isNotBlank() }
             }
         }
 
@@ -494,7 +492,9 @@ class AppUpdateManager(context: Context) {
                 }
                 val isCritical = rawBody.contains("[critical]", ignoreCase = true) ||
                     rawBody.contains("critical", ignoreCase = true)
-                val changelogLines = parseChangelogHighlights(body)
+                val categorizedChanges = WhatsNewRepository.parseCategorizedReleaseChanges(body)
+                val changelogLines = categorizedChanges.flatMap { it.items }
+                    .ifEmpty { parseChangelogHighlights(body) }
                 val htmlUrl = root.optString("html_url", "").trim()
 
                 val assetsArray = root.optJSONArray("assets") ?: return@runCatching null
@@ -529,7 +529,8 @@ class AppUpdateManager(context: Context) {
                     apkFileName = apkFileName,
                     apkSizeBytes = apkSizeBytes,
                     formattedSize = formatUpdateSizeBytes(apkSizeBytes),
-                    htmlReleaseUrl = htmlUrl
+                    htmlReleaseUrl = htmlUrl,
+                    categorizedChanges = categorizedChanges
                 )
             }.getOrNull()
         }

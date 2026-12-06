@@ -45,8 +45,13 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -81,11 +86,8 @@ fun WhatsNewDialog(
         }
     }
 
-    val popupBullets = remember(releaseNotes) {
-        releaseNotes
-            .map { it.toConcisePopupBullet() }
-            .filter { it.isNotBlank() }
-            .take(WhatsNewRepository.MAX_POPUP_HIGHLIGHTS)
+    val categorizedSections = remember(releaseNotes) {
+        WhatsNewRepository.groupNotesByCategory(releaseNotes)
     }
 
     val colorScheme = MaterialTheme.colorScheme
@@ -216,20 +218,18 @@ fun WhatsNewDialog(
 
                     Spacer(modifier = Modifier.height(18.dp))
 
-                    // Single clean Liquid Glass highlight card with 4–5 crisp bullet rows
+                    // Single clean Liquid Glass highlight card with categorized, non-truncated bullets
                     AnimatedContent(
-                        targetState = popupBullets,
+                        targetState = categorizedSections,
                         transitionSpec = {
                             fadeIn(animationSpec = tween(200)) togetherWith
                                 fadeOut(animationSpec = tween(140))
                         },
                         label = "whats_new_bullets_transition"
-                    ) { bullets ->
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) { sections ->
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 320.dp)
                                 .clip(bulletCardShape)
                                 .background(primary.copy(alpha = 0.06f))
                                 .border(
@@ -237,32 +237,50 @@ fun WhatsNewDialog(
                                     color = primary.copy(alpha = 0.16f),
                                     shape = bulletCardShape
                                 )
-                                .verticalScroll(rememberScrollState())
-                                .padding(horizontal = 16.dp, vertical = 16.dp)
-                                .testTag("whats_new_notes_list")
+                                .padding(horizontal = 16.dp, vertical = 15.dp)
                         ) {
-                            bullets.forEach { bullet ->
-                                Row(
-                                    verticalAlignment = Alignment.Top,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Box(
+                            val totalBulletCount = remember(sections) {
+                                sections.sumOf { it.items.size }
+                            }
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 300.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .testTag("whats_new_notes_list")
+                            ) {
+                                sections.forEach { section ->
+                                    val categoryAccent = when (section.category) {
+                                        ReleaseChangeCategory.NEW -> primary
+                                        ReleaseChangeCategory.IMPROVED -> colorScheme.tertiary
+                                        ReleaseChangeCategory.FIXED -> colorScheme.secondary
+                                    }
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
                                         modifier = Modifier
-                                            .padding(top = 7.dp)
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(primary)
-                                    )
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Text(
-                                        text = bullet,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = colorScheme.onSurface,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        lineHeight = 20.sp,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                            .fillMaxWidth()
+                                            .testTag("whats_new_category_${section.category.name.lowercase()}")
+                                    ) {
+                                        Text(
+                                            text = section.category.label,
+                                            color = categoryAccent,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.4.sp,
+                                            maxLines = 1
+                                        )
+                                        section.items.forEach { bullet ->
+                                            DynamicChangelogBulletRow(
+                                                bullet = bullet,
+                                                dotColor = categoryAccent,
+                                                baseFontSp = 12f,
+                                                totalBulletCount = totalBulletCount,
+                                                overrideFontSize = 12.sp,
+                                                overrideLineHeight = 16.5.sp
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -294,5 +312,157 @@ fun WhatsNewDialog(
                 }
             }
         }
+    }
+}
+
+private val CHANGELOG_LEAD_SEPARATOR_REGEX = Regex("""(\s+—\s+|:\s+)""")
+
+/**
+ * Computes an adaptive base bullet font size in `sp` smoothly scaled between `11.sp` and `13.sp`:
+ * - Compact widths (`< 260.dp`) or enlarged system font scale (`> 1.15f`) -> scales down toward `11.sp` (`lineHeight = 15.sp`)
+ * - Standard widths (`260.dp..320.dp`) -> centers smoothly around `12.sp` (`lineHeight = 16.5.sp`)
+ * - Larger screens / tablets (`> 320.dp`) -> scales up to `13.sp` (`lineHeight = 18.sp`)
+ */
+internal fun computeDynamicBulletBaseFontSp(
+    availableWidthDp: Float,
+    fontScale: Float
+): Float {
+    val widthBaseSp = when {
+        availableWidthDp < 260f -> 11.0f
+        availableWidthDp <= 320f -> {
+            val t = ((availableWidthDp - 260f) / 60f).coerceIn(0f, 1f)
+            11.75f + t * 0.5f
+        }
+        else -> {
+            val t = ((availableWidthDp - 320f) / 60f).coerceIn(0f, 1f)
+            12.5f + t * 0.5f
+        }
+    }
+    val adjusted = if (fontScale > 1.15f) {
+        val excess = ((fontScale - 1.15f) / 0.35f).coerceIn(0f, 1f)
+        val pullFactor = excess.coerceAtLeast(0.6f)
+        widthBaseSp - (widthBaseSp - 11.0f) * pullFactor
+    } else {
+        widthBaseSp
+    }
+    return adjusted.coerceIn(11.0f, 13.0f)
+}
+
+/**
+ * Dynamically refines a bullet's `(fontSize, lineHeight)` pair based on total visible bullet count
+ * and individual bullet character length, safely clamped to `>= 10.5.sp`.
+ */
+internal fun computeAdaptiveBulletTypography(
+    baseFontSp: Float,
+    totalBulletCount: Int,
+    bulletLength: Int
+): Pair<TextUnit, TextUnit> {
+    var adjustedSp = baseFontSp
+    if (totalBulletCount > 5) {
+        adjustedSp -= 0.5f
+    }
+    if (bulletLength > 85) {
+        adjustedSp -= if (bulletLength > 120) 1.0f else 0.5f
+    }
+    val clampedSp = adjustedSp.coerceAtLeast(10.5f)
+    // Exact smooth mapping: 11.sp -> 15.sp, 12.sp -> 16.5.sp, 13.sp -> 18.sp
+    val lineHeightSp = (1.5f * clampedSp - 1.5f).coerceAtLeast(14.25f)
+    return clampedSp.sp to lineHeightSp.sp
+}
+
+/**
+ * Formats a changelog bullet with its leading title (before `:` or `—`) in `FontWeight.SemiBold`
+ * (`onSurface`) and the trailing description in `FontWeight.Normal` (`onSurfaceVariant`).
+ */
+internal fun buildStyledChangelogBulletText(
+    bullet: String,
+    titleColor: Color,
+    descriptionColor: Color
+): AnnotatedString {
+    val match = CHANGELOG_LEAD_SEPARATOR_REGEX.find(bullet)
+    return buildAnnotatedString {
+        if (match != null && match.range.first in 2..64) {
+            val leadTitle = bullet.substring(0, match.range.first)
+            val separator = match.value
+            val description = bullet.substring(match.range.last + 1)
+            withStyle(
+                SpanStyle(
+                    color = titleColor,
+                    fontWeight = FontWeight.SemiBold
+                )
+            ) {
+                append(leadTitle)
+            }
+            withStyle(
+                SpanStyle(
+                    color = descriptionColor,
+                    fontWeight = FontWeight.Normal
+                )
+            ) {
+                append(separator)
+                append(description)
+            }
+        } else {
+            withStyle(
+                SpanStyle(
+                    color = titleColor,
+                    fontWeight = FontWeight.SemiBold
+                )
+            ) {
+                append(bullet)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun DynamicChangelogBulletRow(
+    bullet: String,
+    dotColor: Color,
+    baseFontSp: Float,
+    totalBulletCount: Int,
+    modifier: Modifier = Modifier,
+    overrideFontSize: TextUnit? = null,
+    overrideLineHeight: TextUnit? = null
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val (computedFontSize, computedLineHeight) = remember(baseFontSp, totalBulletCount, bullet.length) {
+        computeAdaptiveBulletTypography(
+            baseFontSp = baseFontSp,
+            totalBulletCount = totalBulletCount,
+            bulletLength = bullet.length
+        )
+    }
+    val resolvedFontSize = overrideFontSize ?: computedFontSize
+    val resolvedLineHeight = overrideLineHeight ?: computedLineHeight
+
+    val styledText = remember(bullet, colorScheme.onSurface, colorScheme.onSurfaceVariant) {
+        buildStyledChangelogBulletText(
+            bullet = bullet,
+            titleColor = colorScheme.onSurface,
+            descriptionColor = colorScheme.onSurfaceVariant
+        )
+    }
+    val dotTopOffset = ((resolvedLineHeight.value - 6f) / 2f).coerceAtLeast(4f).dp
+
+    Row(
+        verticalAlignment = Alignment.Top,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(top = dotTopOffset)
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(dotColor)
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Text(
+            text = styledText,
+            fontSize = resolvedFontSize,
+            lineHeight = resolvedLineHeight,
+            maxLines = Int.MAX_VALUE,
+            modifier = Modifier.weight(1f)
+        )
     }
 }

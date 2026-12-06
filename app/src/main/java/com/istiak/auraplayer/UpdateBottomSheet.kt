@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -22,7 +23,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.NewReleases
@@ -33,6 +33,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,6 +41,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -137,6 +139,10 @@ fun LiquidGlassUpdateDialog(
     }
     val laterButtonText = if (isDark) Color(0xFFE2E8F0) else Color(0xFF334155)
     val mutedSlate = if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B)
+    val primaryAccent = MaterialTheme.colorScheme.primary
+    val categorizedSections = remember(release.body, release.categorizedChanges) {
+        release.resolveCategorizedChanges()
+    }
 
     Dialog(
         onDismissRequest = onLater,
@@ -259,16 +265,14 @@ fun LiquidGlassUpdateDialog(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // Scrollable Release Notes Card
+                // Scrollable Categorized Release Notes Card
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 220.dp)
                         .clip(RoundedCornerShape(18.dp))
                         .background(notesCardBg)
                         .border(1.dp, notesCardBorder, RoundedCornerShape(18.dp))
                         .padding(14.dp)
-                        .verticalScroll(rememberScrollState())
                         .testTag("update_sheet_changelog_card")
                 ) {
                     Row(
@@ -318,29 +322,53 @@ fun LiquidGlassUpdateDialog(
                     )
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        release.changelogLines.forEach { line ->
-                            Row(
-                                verticalAlignment = Alignment.Top,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = if (release.isCritical) Color(0xFFEF4444) else auraBlue,
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                        val fontScale = LocalDensity.current.fontScale
+                        val baseFontSp = computeDynamicBulletBaseFontSp(
+                            availableWidthDp = maxWidth.value,
+                            fontScale = fontScale
+                        )
+                        val totalBulletCount = remember(categorizedSections) {
+                            categorizedSections.sumOf { it.items.size }
+                        }
+                        val categoryHeaderSp = (baseFontSp - 0.5f).coerceIn(10.5f, 12.0f).sp
+
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 280.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            categorizedSections.forEach { section ->
+                                val categoryAccent = when (section.category) {
+                                    ReleaseChangeCategory.NEW -> if (release.isCritical) Color(0xFFEF4444) else primaryAccent
+                                    ReleaseChangeCategory.IMPROVED -> if (isDark) Color(0xFF60A5FA) else Color(0xFF2563EB)
+                                    ReleaseChangeCategory.FIXED -> if (isDark) Color(0xFF34D399) else Color(0xFF059669)
+                                }
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(7.dp),
                                     modifier = Modifier
-                                        .padding(top = 2.dp)
-                                        .size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(9.dp))
-                                Text(
-                                    text = line,
-                                    color = palette.primaryText,
-                                    fontSize = 13.sp,
-                                    lineHeight = 18.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.weight(1f)
-                                )
+                                        .fillMaxWidth()
+                                        .testTag("update_category_${section.category.name.lowercase()}")
+                                ) {
+                                    Text(
+                                        text = section.category.label,
+                                        color = categoryAccent,
+                                        fontSize = categoryHeaderSp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.5.sp,
+                                        maxLines = 1
+                                    )
+                                    section.items.forEach { bullet ->
+                                        DynamicChangelogBulletRow(
+                                            bullet = bullet,
+                                            dotColor = categoryAccent,
+                                            baseFontSp = baseFontSp,
+                                            totalBulletCount = totalBulletCount
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

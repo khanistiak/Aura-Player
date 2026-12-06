@@ -1,6 +1,11 @@
 package com.istiak.auraplayer
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -34,7 +39,9 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.WifiOff
@@ -50,13 +57,13 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -78,15 +85,16 @@ import kotlinx.coroutines.delay
 
 /**
  * Sleek Liquid Glass ModalBottomSheet ("Aura Share") for local Wi-Fi video transfer.
- * Starts [WifiTransferServer] ONLY while this sheet is open and immediately closes the socket
- * and all coroutines on dispose/dismiss.
+ * Controlled explicitly via Start Server / Stop Server backed by [AuraShareService].
+ * Closing or dismissing this sheet keeps [AuraShareService] running in the background.
  */
 @Suppress("DEPRECATION")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WifiTransferSheet(
     onDismiss: () -> Unit,
-    onPlayReceivedVideo: (VideoItem) -> Unit
+    onPlayReceivedVideo: (VideoItem) -> Unit,
+    onServerStopped: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -96,17 +104,33 @@ fun WifiTransferSheet(
     val onSurface = MaterialTheme.colorScheme.onSurface
     val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
 
-    val server = remember(context) { WifiTransferServer(context) }
+    val server = remember(context) { WifiTransferServer.getSharedInstance(context) }
     val state by server.uiState.collectAsState()
     var copiedFeedback by remember { mutableStateOf(false) }
+    var pendingForceRestart by remember { mutableStateOf(false) }
 
-    LaunchedEffect(server) {
-        server.start()
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        // Start foreground service gracefully whether notification permission was granted or denied
+        AuraShareService.startService(context, forceRestart = pendingForceRestart)
+        pendingForceRestart = false
     }
 
-    DisposableEffect(server) {
-        onDispose {
-            server.stop()
+    val requestStartAuraShare: (Boolean) -> Unit = { forceRestart ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                AuraShareService.startService(context, forceRestart = forceRestart)
+            } else {
+                pendingForceRestart = forceRestart
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        } else {
+            AuraShareService.startService(context, forceRestart = forceRestart)
         }
     }
 
@@ -139,7 +163,7 @@ fun WifiTransferSheet(
 
     ModalBottomSheet(
         onDismissRequest = {
-            server.stop()
+            // Closing the sheet intentionally keeps AuraShareService running in the background
             onDismiss()
         },
         sheetState = sheetState,
@@ -221,7 +245,7 @@ fun WifiTransferSheet(
 
                     IconButton(
                         onClick = {
-                            server.stop()
+                            // Dismissing keeps AuraShareService alive until explicitly stopped
                             onDismiss()
                         },
                         modifier = Modifier
@@ -248,6 +272,71 @@ fun WifiTransferSheet(
                         .padding(bottom = 22.dp)
                 ) {
                     when (state.status) {
+                        WifiTransferServerStatus.STOPPED -> {
+                            GlassTransferCard(isDark = isDark) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 6.dp)
+                                        .testTag("wifi_transfer_stopped_state")
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(50.dp)
+                                            .clip(CircleShape)
+                                            .background(primary.copy(alpha = 0.14f))
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.WifiTethering,
+                                            contentDescription = null,
+                                            tint = primary,
+                                            modifier = Modifier.size(26.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = "Aura Share Server Stopped",
+                                        color = onSurface,
+                                        fontSize = 15.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "Start the local Wi-Fi server to upload videos from a browser or download from your Movies folder — even with the screen off.",
+                                        color = onSurfaceVariant,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 17.sp
+                                    )
+                                    Button(
+                                        onClick = { requestStartAuraShare(false) },
+                                        shape = CircleShape,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = primary,
+                                            contentColor = MaterialTheme.colorScheme.onPrimary
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("wifi_transfer_start_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PowerSettingsNew,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Start Server",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         WifiTransferServerStatus.STARTING -> {
                             GlassTransferCard(isDark = isDark) {
                                 Row(
@@ -306,7 +395,7 @@ fun WifiTransferSheet(
                                         fontSize = 12.5.sp
                                     )
                                     Button(
-                                        onClick = { server.start() },
+                                        onClick = { requestStartAuraShare(true) },
                                         shape = RoundedCornerShape(999.dp),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = primary,
@@ -340,7 +429,7 @@ fun WifiTransferSheet(
                                         fontWeight = FontWeight.Medium
                                     )
                                     Button(
-                                        onClick = { server.start() },
+                                        onClick = { requestStartAuraShare(true) },
                                         shape = RoundedCornerShape(999.dp),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = primary,
@@ -371,14 +460,14 @@ fun WifiTransferSheet(
                                                 color = primary.copy(alpha = 0.35f),
                                                 shape = RoundedCornerShape(999.dp)
                                             )
-                                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                                            .padding(horizontal = 12.dp, vertical = 6.dp)
                                             .testTag("wifi_transfer_active_pill")
                                     ) {
                                         PulsingPrimaryDot(color = primary)
                                         Text(
-                                            text = "Server Active",
+                                            text = "Server Active — Safe to switch apps or turn off screen",
                                             color = primary,
-                                            fontSize = 12.5.sp,
+                                            fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold
                                         )
                                     }
@@ -465,12 +554,42 @@ fun WifiTransferSheet(
                                         fontSize = 12.5.sp,
                                         lineHeight = 17.sp
                                     )
+
+                                    // Prominent manual Stop Server button
+                                    Button(
+                                        onClick = {
+                                            AuraShareService.stopService(context)
+                                            onServerStopped()
+                                        },
+                                        shape = CircleShape,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.error,
+                                            contentColor = MaterialTheme.colorScheme.onError
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 11.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("wifi_transfer_stop_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.StopCircle,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Stop Server",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
 
-                    // Two-way Movies-only sandbox & auto-stop security reassurance pill
+                    // Two-way Movies-only sandbox & background control reassurance pill
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -493,7 +612,11 @@ fun WifiTransferSheet(
                             modifier = Modifier.size(15.dp)
                         )
                         Text(
-                            text = "Send & receive videos in Movies folder only • Server stops automatically when closed",
+                            text = if (state.status == WifiTransferServerStatus.ACTIVE) {
+                                "Movies folder only • Keeps running in background until you tap Stop"
+                            } else {
+                                "Send & receive videos in Movies folder only • Private Vault is never exposed"
+                            },
                             color = onSurfaceVariant,
                             fontSize = 12.sp,
                             lineHeight = 16.sp,
@@ -595,7 +718,6 @@ fun WifiTransferSheet(
                                     onSurface = onSurface,
                                     onSurfaceVariant = onSurfaceVariant,
                                     onPlay = {
-                                        server.stop()
                                         onPlayReceivedVideo(item.videoItem)
                                     }
                                 )
