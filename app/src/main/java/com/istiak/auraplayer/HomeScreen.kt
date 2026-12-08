@@ -133,15 +133,11 @@ fun HomeScreen(
         settings.viewMode == LibraryViewMode.FOLDER &&
         selectedFlatFolderPath != null
     val isDrilledDown = isDrilledInTree || isDrilledInFlatFolder
-    val continueWatchingItems = remember(selectedTab, videos, playbackProgress) {
-        if (selectedTab == MainNavTab.HOME) {
-            playbackProgress.continueWatchingItems(videos = videos, maxCount = 5)
-        } else {
-            emptyList()
-        }
+    val continueWatchingItems = remember(videos, playbackProgress) {
+        playbackProgress.continueWatchingItems(videos = videos, maxCount = 5)
     }
 
-    val currentViewVideos = remember(
+    val currentViewVideos by remember(
         selectedTab,
         settings.viewMode,
         directoryRoot,
@@ -150,16 +146,18 @@ fun HomeScreen(
         selectedFlatFolderPath,
         videos
     ) {
-        when {
-            selectedTab == MainNavTab.ALL_VIDEOS || settings.viewMode == LibraryViewMode.LIBRARY -> videos
-            settings.viewMode == LibraryViewMode.FOLDER && selectedFlatFolderPath != null -> {
-                folders.find { it.path == selectedFlatFolderPath || it.name == selectedFlatFolderPath }?.videos ?: videos
+        androidx.compose.runtime.derivedStateOf {
+            when {
+                selectedTab == MainNavTab.ALL_VIDEOS || settings.viewMode == LibraryViewMode.LIBRARY -> videos
+                settings.viewMode == LibraryViewMode.FOLDER && selectedFlatFolderPath != null -> {
+                    folders.find { it.path == selectedFlatFolderPath || it.name == selectedFlatFolderPath }?.videos ?: videos
+                }
+                settings.viewMode == LibraryViewMode.TREE && currentTreePath.isNotEmpty() -> {
+                    val node = DirectoryTreeBuilder.getNodeAtPath(directoryRoot, currentTreePath)
+                    node.allRecursiveVideos.ifEmpty { videos }
+                }
+                else -> videos
             }
-            settings.viewMode == LibraryViewMode.TREE && currentTreePath.isNotEmpty() -> {
-                val node = DirectoryTreeBuilder.getNodeAtPath(directoryRoot, currentTreePath)
-                node.allRecursiveVideos.ifEmpty { videos }
-            }
-            else -> videos
         }
     }
 

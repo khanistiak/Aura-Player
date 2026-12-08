@@ -12,10 +12,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 private val Context.playbackMemoryDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "aura_playback_memory"
 )
+
+private val inMemoryPlaybackCache = ConcurrentHashMap<String, VideoPlaybackMemory>()
 
 data class VideoPlaybackMemory(
     val videoId: Long,
@@ -33,7 +36,7 @@ data class VideoPlaybackMemory(
 )
 
 /**
- * Persists smart per-video playback memory in Jetpack DataStore:
+ * Persists smart per-video playback memory in memory + SharedPreferences + Jetpack DataStore:
  * - Exact resume timestamp (`resumePositionMs`)
  * - Selected audio track (`selectedAudioGroupIndex`, `selectedAudioTrackIndex`)
  * - Selected subtitle track (`selectedSubtitleGroupIndex`, `selectedSubtitleTrackIndex`, `areSubtitlesEnabled`)
@@ -43,44 +46,77 @@ data class VideoPlaybackMemory(
  */
 class PlaybackMemoryRepository(private val context: Context) {
 
-    private fun keyForVideo(videoId: Long, videoUri: String): Preferences.Key<String> {
+    private val fastPrefs = context.applicationContext.getSharedPreferences(
+        "aura_playback_memory_fast_cache",
+        Context.MODE_PRIVATE
+    )
+
+    private fun rawKeyForVideo(videoId: Long, videoUri: String): String {
         val stableId = if (videoId > 0L) "vid_$videoId" else "uri_${videoUri.hashCode()}"
-        return stringPreferencesKey("memory_$stableId")
+        return "memory_$stableId"
+    }
+
+    private fun keyForVideo(videoId: Long, videoUri: String): Preferences.Key<String> {
+        return stringPreferencesKey(rawKeyForVideo(videoId, videoUri))
+    }
+
+    fun updateMemoryInMemory(memory: VideoPlaybackMemory) {
+        val rawKey = rawKeyForVideo(memory.videoId, memory.videoUri)
+        inMemoryPlaybackCache[rawKey] = memory
     }
 
     fun observeMemory(videoId: Long, videoUri: String): Flow<VideoPlaybackMemory?> {
         val prefKey = keyForVideo(videoId, videoUri)
+        val rawKey = rawKeyForVideo(videoId, videoUri)
         return context.playbackMemoryDataStore.data.map { prefs ->
-            prefs[prefKey]?.let { rawJson -> parseJson(videoId, videoUri, rawJson) }
+            inMemoryPlaybackCache[rawKey]
+                ?: prefs[prefKey]?.let { rawJson -> parseJson(videoId, videoUri, rawJson) }
         }
     }
 
-    suspend fun getMemory(videoId: Long, videoUri: String): VideoPlaybackMemory? =
-        withContext(Dispatchers.IO) {
-            val prefKey = keyForVideo(videoId, videoUri)
-            val prefs = context.playbackMemoryDataStore.data.first()
-            prefs[prefKey]?.let { rawJson -> parseJson(videoId, videoUri, rawJson) }
+    suspend fun getMemory(videoId: Long, videoUri: String): VideoPlaybackMemory? {
+        val rawKey = rawKeyForVideo(videoId, videoUri)
+        inMemoryPlaybackCache[rawKey]?.let { return it }
+        return withContext(Dispatchers.IO) {
+            fastPrefs.getString(rawKey, null)?.let { fastJson ->
+                parseJson(videoId, videoUri, fastJson)?.also { inMemoryPlaybackCache[rawKey] = it }
+            } ?: run {
+                val prefKey = keyForVideo(videoId, videoUri)
+                val prefs = context.playbackMemoryDataStore.data.first()
+                prefs[prefKey]?.let { rawJson ->
+                    parseJson(videoId, videoUri, rawJson)?.also { inMemoryPlaybackCache[rawKey] = it }
+                }
+            }
         }
+    }
 
-    suspend fun saveMemory(memory: VideoPlaybackMemory) = withContext(Dispatchers.IO) {
-        val prefKey = keyForVideo(memory.videoId, memory.videoUri)
-        val json = JSONObject().apply {
-            put("videoId", memory.videoId)
-            put("videoUri", memory.videoUri)
-            put("resumePositionMs", memory.resumePositionMs)
-            put("selectedAudioGroupIndex", memory.selectedAudioGroupIndex)
-            put("selectedAudioTrackIndex", memory.selectedAudioTrackIndex)
-            put("selectedSubtitleGroupIndex", memory.selectedSubtitleGroupIndex)
-            put("selectedSubtitleTrackIndex", memory.selectedSubtitleTrackIndex)
-            put("areSubtitlesEnabled", memory.areSubtitlesEnabled)
-            put("subtitleSyncOffsetMs", memory.subtitleSyncOffsetMs)
-            put("scaleMode", memory.scaleMode.name)
-            put("externalSubtitlePath", memory.externalSubtitlePath ?: "")
-            put("updatedAtMs", System.currentTimeMillis())
-        }.toString()
+    suspend fun saveMemory(memory: VideoPlaybackMemory) {
+        val rawKey = rawKeyForVideo(memory.videoId, memory.videoUri)
+        inMemoryPlaybackCache[rawKey] = memory
+        withContext(Dispatchers.IO) {
+            val prefKey = keyForVideo(memory.videoId, memory.videoUri)
+            val json = JSONObject().apply {
+                put("videoId", memory.videoId)
+                put("videoUri", memory.videoUri)
+                put("resumePositionMs", memory.resumePositionMs)
+                put("selectedAudioGroupIndex", memory.selectedAudioGroupIndex)
+                put("selectedAudioTrackIndex", memory.selectedAudioTrackIndex)
+                put("selectedSubtitleGroupIndex", memory.selectedSubtitleGroupIndex)
+                put("selectedSubtitleTrackIndex", memory.selectedSubtitleTrackIndex)
+                put("areSubtitlesEnabled", memory.areSubtitlesEnabled)
+                put("subtitleSyncOffsetMs", memory.subtitleSyncOffsetMs)
+                put("scaleMode", memory.scaleMode.name)
+                put("externalSubtitlePath", memory.externalSubtitlePath ?: "")
+                put("updatedAtMs", System.currentTimeMillis())
+            }.toString()
 
-        context.playbackMemoryDataStore.edit { prefs ->
-            prefs[prefKey] = json
+            fastPrefs.edit()
+                .putString(rawKey, json)
+                .apply()
+
+            context.playbackMemoryDataStore.edit { prefs ->
+                prefs[prefKey] = json
+            }
         }
     }
 

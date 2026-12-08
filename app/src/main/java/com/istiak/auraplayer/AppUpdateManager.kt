@@ -66,10 +66,19 @@ data class ReleaseUpdateInfo(
     val formattedApkSize: String
         get() = formattedSize
 
-    fun resolveCategorizedChanges(): List<CategorizedReleaseSection> {
-        return categorizedChanges.ifEmpty {
-            WhatsNewRepository.parseCategorizedReleaseChanges(body)
+    fun resolveCategorizedChanges(maxItemsPerCategory: Int = 2): List<CategorizedReleaseSection> {
+        val parsedFromBody = WhatsNewRepository.parseGitHubReleaseChanges(body)
+        if (parsedFromBody.isNotEmpty()) {
+            return WhatsNewRepository.groupNotesByCategory(
+                notes = parsedFromBody,
+                maxItemsPerCategory = maxItemsPerCategory
+            )
         }
+        return categorizedChanges.takeIf { it.isNotEmpty() }
+            ?: WhatsNewRepository.groupNotesByCategory(
+                notes = defaultFallbackNotes,
+                maxItemsPerCategory = maxItemsPerCategory
+            )
     }
 }
 
@@ -492,7 +501,12 @@ class AppUpdateManager(context: Context) {
                 }
                 val isCritical = rawBody.contains("[critical]", ignoreCase = true) ||
                     rawBody.contains("critical", ignoreCase = true)
-                val categorizedChanges = WhatsNewRepository.parseCategorizedReleaseChanges(body)
+                val parsedChanges = WhatsNewRepository.parseGitHubReleaseChanges(body)
+                    .ifEmpty { defaultFallbackNotes }
+                val categorizedChanges = WhatsNewRepository.groupNotesByCategory(
+                    notes = parsedChanges,
+                    maxItemsPerCategory = 2
+                )
                 val changelogLines = categorizedChanges.flatMap { it.items }
                     .ifEmpty { parseChangelogHighlights(body) }
                 val htmlUrl = root.optString("html_url", "").trim()

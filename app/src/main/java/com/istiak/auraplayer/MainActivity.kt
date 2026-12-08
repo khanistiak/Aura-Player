@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -26,6 +27,7 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -318,6 +320,7 @@ class MainActivity : FragmentActivity() {
 
     private var isActivelyPlayingVideo: Boolean = false
     private var pipAspectRatio: Rational = Rational(16, 9)
+    private val isInPipModeState = mutableStateOf(false)
     private val showUpdateSheetRequestState = mutableStateOf(false)
     private val showAuraShareRequestState = mutableStateOf(false)
     private val incomingVideoRequestState = mutableStateOf<IncomingVideoRequest?>(null)
@@ -394,14 +397,28 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        val currentlyInPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+        isInPipModeState.value = currentlyInPip
+        if (currentlyInPip || isActivelyPlayingVideo) {
+            window.decorView.setBackgroundColor(android.graphics.Color.BLACK)
+        }
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         if (isActivelyPlayingVideo && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            runCatching {
+            window.decorView.setBackgroundColor(android.graphics.Color.BLACK)
+            isInPipModeState.value = true
+            val entered = runCatching {
                 val params = PictureInPictureParams.Builder()
                     .setAspectRatio(pipAspectRatio)
                     .build()
                 enterPictureInPictureMode(params)
+            }.getOrDefault(false)
+            if (!entered) {
+                isInPipModeState.value = isInPictureInPictureMode
             }
         }
     }
@@ -416,6 +433,12 @@ class MainActivity : FragmentActivity() {
         setTheme(R.style.Theme_AuraPlayer_Starting)
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        addOnPictureInPictureModeChangedListener { info ->
+            isInPipModeState.value = info.isInPictureInPictureMode
+            if (info.isInPictureInPictureMode || isActivelyPlayingVideo) {
+                window.decorView.setBackgroundColor(android.graphics.Color.BLACK)
+            }
+        }
         UpdateCheckWorker.schedulePeriodicCheck(applicationContext)
         processIncomingIntent(intent)
 
@@ -432,6 +455,7 @@ class MainActivity : FragmentActivity() {
             val openUpdateSheetFromNotification by showUpdateSheetRequestState
             val openAuraShareFromNotification by showAuraShareRequestState
             val incomingVideoRequest by incomingVideoRequestState
+            val isInPipMode by isInPipModeState
 
             val useDarkTheme = when (settings.themeMode) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
@@ -475,6 +499,7 @@ class MainActivity : FragmentActivity() {
                         onConsumeAuraShareNotificationIntent = {
                             showAuraShareRequestState.value = false
                         },
+                        isInPictureInPictureMode = isInPipMode,
                         onUpdatePipState = { activeForPip, ratio ->
                             isActivelyPlayingVideo = activeForPip
                             pipAspectRatio = ratio
@@ -501,6 +526,7 @@ fun AuraPlayerApp(
     onConsumeUpdateSheetNotificationIntent: () -> Unit = {},
     openAuraShareFromNotification: Boolean = false,
     onConsumeAuraShareNotificationIntent: () -> Unit = {},
+    isInPictureInPictureMode: Boolean = false,
     onUpdatePipState: (Boolean, Rational) -> Unit = { _, _ -> }
 ) {
     val palette = LocalExtendedPalette.current
@@ -517,9 +543,7 @@ fun AuraPlayerApp(
     val appUpdateManager = remember(activity) { AppUpdateManager(activity.applicationContext) }
     val whatsNewRepository = remember(activity) { WhatsNewRepository(activity.applicationContext) }
     val playlists by playlistRepository.playlistsFlow.collectAsState(initial = emptyList())
-    val playbackProgress by playbackProgressStore.progressFlow.collectAsState(
-        initial = PlaybackProgressSnapshot()
-    )
+    val playbackProgress by playbackProgressStore.progressFlow.collectAsState()
     var startupUpdateRelease by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
     var showUpdateBottomSheet by rememberSaveable { mutableStateOf(false) }
     var hasCompletedStartupUpdateCheck by rememberSaveable { mutableStateOf(false) }
@@ -780,15 +804,18 @@ fun AuraPlayerApp(
         }
         val playlist = listOf(resolvedFirst) + stubs.drop(1)
 
-        activity.requestedOrientation = resolveTargetActivityOrientation(
-            mode = currentSettings.videoOrientationMode,
+        forceResumeOnPlayerStart = false
+        activePlaylist = playlist
+        activePlayingVideo = resolvedFirst
+        val externalTargetOrientation = resolveTargetActivityOrientation(
+            mode = settings.videoOrientationMode,
             width = resolvedFirst.width,
             height = resolvedFirst.height,
             rotationDegrees = resolvedFirst.rotationDegrees
         )
-        forceResumeOnPlayerStart = false
-        activePlaylist = playlist
-        activePlayingVideo = resolvedFirst
+        if (activity.requestedOrientation != externalTargetOrientation) {
+            activity.requestedOrientation = externalTargetOrientation
+        }
         pendingExternalVideoRequest = null
     }
 
@@ -797,37 +824,55 @@ fun AuraPlayerApp(
         playlist: List<VideoItem>,
         forceResumeOnStart: Boolean = false
     ) {
+        // Set activePlayingVideo FIRST so the dark player surface mounts immediately on frame 1,
+        // and synchronously request the target orientation so landscape videos open straight into
+        // landscape without rendering a portrait player frame first.
+        forceResumeOnPlayerStart = forceResumeOnStart
+        activePlaylist = playlist
+        activePlayingVideo = video
+
+        val targetOrientation = resolveTargetActivityOrientation(
+            mode = settings.videoOrientationMode,
+            width = video.width,
+            height = video.height,
+            rotationDegrees = video.rotationDegrees
+        )
+        if (activity.requestedOrientation != targetOrientation) {
+            activity.requestedOrientation = targetOrientation
+        }
+
         val isNetworkStream = video.uri.scheme?.lowercase() in NETWORK_STREAM_SCHEMES
         val needsResolution = !isNetworkStream && (
             video.width <= 0 || video.height <= 0 ||
                 Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
                 video.isVaultItem
             )
-        if (!needsResolution) {
-            activity.requestedOrientation = resolveTargetActivityOrientation(
-                mode = currentSettings.videoOrientationMode,
-                width = video.width,
-                height = video.height,
-                rotationDegrees = video.rotationDegrees
-            )
-            forceResumeOnPlayerStart = forceResumeOnStart
-            activePlaylist = playlist
-            activePlayingVideo = video
-        } else {
-            coroutineScope.launch {
-                val resolved = videoRepository.resolveDimensionsBeforePlayback(video)
+        if (needsResolution) {
+            coroutineScope.launch(Dispatchers.IO) {
+                val resolved = runCatching {
+                    videoRepository.resolveDimensionsBeforePlayback(video)
+                }.getOrDefault(video)
                 val updatedPlaylist = playlist.map { item ->
                     if (item.id == resolved.id && item.uri == resolved.uri) resolved else item
                 }
-                activity.requestedOrientation = resolveTargetActivityOrientation(
-                    mode = currentSettings.videoOrientationMode,
-                    width = resolved.width,
-                    height = resolved.height,
-                    rotationDegrees = resolved.rotationDegrees
-                )
-                forceResumeOnPlayerStart = forceResumeOnStart
-                activePlaylist = updatedPlaylist
-                activePlayingVideo = resolved
+                withContext(Dispatchers.Main.immediate) {
+                    if (activePlayingVideo?.id == video.id && activePlayingVideo?.uri == video.uri) {
+                        activePlaylist = updatedPlaylist
+                        if ((video.width <= 0 || video.height <= 0) &&
+                            resolved.width > 0 && resolved.height > 0
+                        ) {
+                            val resolvedOrientation = resolveTargetActivityOrientation(
+                                mode = settings.videoOrientationMode,
+                                width = resolved.width,
+                                height = resolved.height,
+                                rotationDegrees = resolved.rotationDegrees
+                            )
+                            if (activity.requestedOrientation != resolvedOrientation) {
+                                activity.requestedOrientation = resolvedOrientation
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1643,24 +1688,44 @@ fun AuraPlayerApp(
         }
     }
 
-    val folders = remember(allVideos, settings.sortField, settings.sortAscending) {
-        videoRepository.groupVideosByFolder(
-            videos = allVideos,
-            sortField = settings.sortField,
-            sortAscending = settings.sortAscending
+    var folders by remember {
+        mutableStateOf(
+            videoRepository.groupVideosByFolder(
+                videos = allVideos,
+                sortField = settings.sortField,
+                sortAscending = settings.sortAscending
+            )
         )
     }
-
-    val treeVideos = remember(allVideos, selectedStorageVolumeId, mountedStorageVolumes) {
-        filterVideosByStorageVolume(allVideos, selectedStorageVolumeId, mountedStorageVolumes)
+    LaunchedEffect(allVideos, settings.sortField, settings.sortAscending) {
+        folders = withContext(Dispatchers.Default) {
+            videoRepository.groupVideosByFolder(
+                videos = allVideos,
+                sortField = settings.sortField,
+                sortAscending = settings.sortAscending
+            )
+        }
     }
 
-    val directoryRoot = remember(treeVideos, settings.sortField, settings.sortAscending) {
-        DirectoryTreeBuilder.buildTree(
-            videos = treeVideos,
-            sortField = settings.sortField,
-            sortAscending = settings.sortAscending
+    var directoryRoot by remember {
+        val initialTreeVideos = filterVideosByStorageVolume(allVideos, selectedStorageVolumeId, mountedStorageVolumes)
+        mutableStateOf(
+            DirectoryTreeBuilder.buildTree(
+                videos = initialTreeVideos,
+                sortField = settings.sortField,
+                sortAscending = settings.sortAscending
+            )
         )
+    }
+    LaunchedEffect(allVideos, selectedStorageVolumeId, mountedStorageVolumes, settings.sortField, settings.sortAscending) {
+        directoryRoot = withContext(Dispatchers.Default) {
+            val filteredTreeVideos = filterVideosByStorageVolume(allVideos, selectedStorageVolumeId, mountedStorageVolumes)
+            DirectoryTreeBuilder.buildTree(
+                videos = filteredTreeVideos,
+                sortField = settings.sortField,
+                sortAscending = settings.sortAscending
+            )
+        }
     }
 
     val selectedVideos = remember(allVideos, selectedVideoIds) {
@@ -1671,7 +1736,14 @@ fun AuraPlayerApp(
         videoRepository.collectAvailableStorageDirectories(allVideos, extraCreatedFolders)
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    val usePitchBlackRoot = isInPictureInPictureMode ||
+        activePlayingVideo != null ||
+        pendingExternalVideoRequest != null
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (usePitchBlackRoot) Color.Black else Color.Transparent)
+    ) {
         Crossfade(
             targetState = when {
                 pendingExternalVideoRequest != null -> "PREPARING_EXTERNAL"
@@ -1690,6 +1762,7 @@ fun AuraPlayerApp(
                 overlayScreen == ActiveOverlayScreen.VAULT -> "VAULT"
                 else -> "MAIN"
             },
+            animationSpec = snap(),
             label = "root_navigation"
         ) { state ->
         when (state) {
@@ -1708,16 +1781,25 @@ fun AuraPlayerApp(
                                 fallbackSavedPosMs = settings.playbackPositionsMs[playing.id] ?: 0L
                             ),
                             forceResumeOnStart = forceResumeOnPlayerStart,
+                            isInPictureInPictureMode = isInPictureInPictureMode,
                             onSavePlaybackProgress = { vid, posMs, totalDurationMs, isPlaybackEnded ->
-                                coroutineScope.launch {
-                                    val effectiveDur = totalDurationMs.takeIf { it > 0L } ?: vid.durationMs.coerceAtLeast(0L)
-                                    val isWatched = isVideoPositionWatched(posMs, effectiveDur, isPlaybackEnded)
-                                    playbackProgressStore.saveProgress(vid, posMs, totalDurationMs, isPlaybackEnded)
+                                val effectiveDur = totalDurationMs.takeIf { it > 0L } ?: vid.durationMs.coerceAtLeast(0L)
+                                val isWatched = isVideoPositionWatched(posMs, effectiveDur, isPlaybackEnded)
+                                // Immediately update the in-memory Continue Watching progress state on the spot (first frame)
+                                playbackProgressStore.updateProgressOptimistically(
+                                    video = vid,
+                                    savedPositionMs = posMs,
+                                    totalDurationMs = effectiveDur,
+                                    isPlaybackEnded = isPlaybackEnded
+                                )
+                                // Persist asynchronously on Dispatchers.IO without blocking UI navigation
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    playbackProgressStore.saveProgress(vid, posMs, effectiveDur, isPlaybackEnded)
                                     settingsStore.recordVideoPlayback(vid.id, vid.uri.toString(), posMs, isWatched)
                                 }
                             },
                             onSaveBrightnessPreference = { videoUriKey, brightness ->
-                                coroutineScope.launch {
+                                coroutineScope.launch(Dispatchers.IO) {
                                     settingsStore.savePlayerBrightness(videoUriKey, brightness)
                                 }
                             },
@@ -1752,6 +1834,7 @@ fun AuraPlayerApp(
                             onClosePlayer = {
                                 isPlayerPlaybackActive = false
                                 forceResumeOnPlayerStart = false
+                                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                                 activePlayingVideo = null
                             }
                         )

@@ -94,13 +94,13 @@ fun SubtitleOverlay(
     onBottomMarginDragCommit: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    if (!areSubtitlesEnabled || isInPipMode) return
+    if (!areSubtitlesEnabled) return
 
-    val activeLines = remember(cueLines, isSubtitleDrawerOpen) {
+    val activeLines = remember(cueLines, isSubtitleDrawerOpen, isInPipMode) {
         val cleaned = cueLines.map { it.trim() }.filter { it.isNotEmpty() }
         if (cleaned.isNotEmpty()) {
             cleaned
-        } else if (isSubtitleDrawerOpen) {
+        } else if (isSubtitleDrawerOpen && !isInPipMode) {
             listOf("Sample subtitle preview text")
         } else {
             emptyList()
@@ -177,7 +177,8 @@ fun SubtitleOverlay(
     ) {
         if (activeLines.isNotEmpty()) {
             val joinedText = remember(activeLines) { activeLines.joinToString("\n") }
-            val fontSize = styleConfig.effectiveTextSizeSp.sp
+            val fontSize = if (isInPipMode) 10.sp else styleConfig.effectiveTextSizeSp.sp
+            val lineHeight = if (isInPipMode) 13.sp else 1.25.em
             val fontWeight = if (styleConfig.isBold) FontWeight.Bold else FontWeight.Medium
             val fontFamily = styleConfig.fontFamily.toComposeFontFamily()
             val textAlign = styleConfig.alignment.toTextAlign()
@@ -185,13 +186,14 @@ fun SubtitleOverlay(
             val borderColor = Color(styleConfig.borderColorArgb)
             val borderAlpha = (styleConfig.borderStrengthPercent.coerceIn(0, 100) / 100f)
             val strokeWidthPx = with(density) {
-                (2.2.dp.toPx() * (0.4f + 0.8f * borderAlpha)).coerceIn(1.2f, 8f)
+                val baseDp = if (isInPipMode) 1.1.dp else 2.2.dp
+                (baseDp.toPx() * (0.4f + 0.8f * borderAlpha)).coerceIn(0.8f, if (isInPipMode) 3f else 8f)
             }
             val textShadow = if (styleConfig.dropShadowEnabled) {
                 Shadow(
                     color = Color.Black.copy(alpha = 0.92f),
-                    offset = Offset(0f, 3f),
-                    blurRadius = 6f
+                    offset = if (isInPipMode) Offset(0f, 1.5f) else Offset(0f, 3f),
+                    blurRadius = if (isInPipMode) 3f else 6f
                 )
             } else {
                 null
@@ -208,20 +210,29 @@ fun SubtitleOverlay(
                 Color.Transparent
             }
 
+            val effectiveBottomPaddingDp = if (isInPipMode) 6.dp else animatedBottomPaddingDp
+            val effectiveHorizontalPaddingDp = if (isInPipMode) 8.dp else 20.dp
+
             Box(
                 contentAlignment = boxAlignment,
                 modifier = Modifier
                     .align(boxAlignment)
                     .fillMaxWidth()
-                    .windowInsetsPadding(
-                        WindowInsets.safeDrawing
-                            .union(WindowInsets.displayCutout)
-                            .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+                    .then(
+                        if (isInPipMode) {
+                            Modifier
+                        } else {
+                            Modifier.windowInsetsPadding(
+                                WindowInsets.safeDrawing
+                                    .union(WindowInsets.displayCutout)
+                                    .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+                            )
+                        }
                     )
                     .padding(
-                        start = 20.dp,
-                        end = 20.dp,
-                        bottom = animatedBottomPaddingDp
+                        start = effectiveHorizontalPaddingDp,
+                        end = effectiveHorizontalPaddingDp,
+                        bottom = effectiveBottomPaddingDp
                     )
             ) {
                 // Interactive Subtitle Cue Container — ONLY this box captures vertical drag gestures!
@@ -237,13 +248,13 @@ fun SubtitleOverlay(
                         .clip(RoundedCornerShape(4.dp))
                         .background(
                             when {
-                                isDraggingSubtitle -> Color.White.copy(alpha = 0.24f)
+                                !isInPipMode && isDraggingSubtitle -> Color.White.copy(alpha = 0.24f)
                                 outerWindowBgColor.alpha > 0.01f -> outerWindowBgColor
                                 else -> Color.Transparent
                             }
                         )
-                        .pointerInput(isScreenLocked, areSubtitlesEnabled) {
-                            if (isScreenLocked || !areSubtitlesEnabled) return@pointerInput
+                        .pointerInput(isScreenLocked, areSubtitlesEnabled, isInPipMode) {
+                            if (isScreenLocked || !areSubtitlesEnabled || isInPipMode) return@pointerInput
                             val pxPerMarginUnit = 1.4.dp.toPx().coerceAtLeast(1f)
                             detectVerticalDragGestures(
                                 onDragStart = {
@@ -276,7 +287,10 @@ fun SubtitleOverlay(
                                 }
                             )
                         }
-                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                        .padding(
+                            horizontal = if (isInPipMode) 4.dp else 8.dp,
+                            vertical = if (isInPipMode) 1.dp else 2.dp
+                        )
                         .testTag("subtitle_ interactive_cue_box")
                 ) {
                     Box(
@@ -301,7 +315,7 @@ fun SubtitleOverlay(
                                 fontWeight = fontWeight,
                                 fontFamily = fontFamily,
                                 textAlign = textAlign,
-                                lineHeight = 1.25.em,
+                                lineHeight = lineHeight,
                                 style = TextStyle(
                                     drawStyle = Stroke(
                                         width = strokeWidthPx,
@@ -319,7 +333,7 @@ fun SubtitleOverlay(
                             fontWeight = fontWeight,
                             fontFamily = fontFamily,
                             textAlign = textAlign,
-                            lineHeight = 1.25.em,
+                            lineHeight = lineHeight,
                             style = TextStyle(shadow = textShadow),
                             modifier = Modifier.testTag("subtitle_cue_text")
                         )
@@ -329,7 +343,7 @@ fun SubtitleOverlay(
         }
 
         // MX Player–Style Center-Screen `↕ <0–150>` OSD Readout while dragging subtitle vertically
-        if (osdAlpha > 0.01f) {
+        if (!isInPipMode && osdAlpha > 0.01f) {
             val osdDropShadow = remember {
                 Shadow(
                     color = Color.Black.copy(alpha = 0.85f),

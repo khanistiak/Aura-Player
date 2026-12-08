@@ -67,10 +67,20 @@ data class VideoItem(
         return effectiveWidth to effectiveHeight
     }
 
+    val aspectRatio: Float
+        get() {
+            val (effectiveWidth, effectiveHeight) = effectiveVisualDimensions()
+            return if (effectiveWidth > 0 && effectiveHeight > 0) {
+                effectiveWidth.toFloat() / effectiveHeight.toFloat()
+            } else {
+                16f / 9f
+            }
+        }
+
     val isPortraitVideo: Boolean
         get() {
             val (effectiveWidth, effectiveHeight) = effectiveVisualDimensions()
-            return effectiveHeight > effectiveWidth
+            return effectiveWidth > 0 && effectiveHeight > 0 && effectiveHeight > effectiveWidth
         }
 
     fun isConsideredNew(watchedVideoIds: Set<Long>, seenBaselineEpochSec: Long = 0L): Boolean {
@@ -169,15 +179,15 @@ data class VideoFolder(
     val name: String,
     val path: String,
     val videos: List<VideoItem>,
-    val subfolders: List<String> = emptyList()
+    val subfolders: List<String> = emptyList(),
+    val videoCount: Int = videos.size,
+    val totalSizeBytes: Long = videos.sumOf { it.sizeBytes },
+    val totalDurationMs: Long = videos.sumOf { it.durationMs }
 ) {
-    val videoCount: Int get() = videos.size
-    val totalSizeBytes: Long get() = videos.sumOf { it.sizeBytes }
-    val totalDurationMs: Long get() = videos.sumOf { it.durationMs }
-    val formattedTotalSize: String get() = formatFileSize(totalSizeBytes)
-    val formattedTotalDuration: String get() = formatFolderDurationCompact(totalDurationMs)
-    val previewVideo: VideoItem? get() = videos.firstOrNull()
-    val has4K: Boolean get() = videos.any { it.resolutionTag == "4K" }
+    val formattedTotalSize: String = formatFileSize(totalSizeBytes)
+    val formattedTotalDuration: String = formatFolderDurationCompact(totalDurationMs)
+    val previewVideo: VideoItem? = videos.firstOrNull()
+    val has4K: Boolean = videos.any { it.resolutionTag == "4K" }
 }
 
 enum class VideoSortOption(val label: String) {
@@ -264,19 +274,15 @@ fun resolveTargetActivityOrientation(
     val isRotated90or270 = (normalizedRot == 90 || normalizedRot == 270)
     val effectiveWidth = if (isRotated90or270) height else width
     val effectiveHeight = if (isRotated90or270) width else height
-    val isPortraitVideo = effectiveHeight > effectiveWidth
+    val isPortraitVideo = effectiveWidth > 0 && effectiveHeight > 0 && effectiveHeight > effectiveWidth
 
     return when (mode) {
         VideoOrientationMode.FREE -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         VideoOrientationMode.VIDEO -> {
-            if (effectiveWidth > 0 && effectiveHeight > 0) {
-                if (isPortraitVideo) {
-                    ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                } else {
-                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                }
+            if (isPortraitVideo) {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             } else {
-                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
         }
         VideoOrientationMode.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT

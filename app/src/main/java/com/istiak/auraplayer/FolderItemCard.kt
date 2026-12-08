@@ -64,12 +64,20 @@ fun DirectoryFolderRowItem(
 ) {
     val palette = LocalExtendedPalette.current
     val isDark = palette.isDark
-    val unwatchedCount = node.unwatchedVideoCount(
-        watchedVideoIds = settings.watchedVideoIds,
-        seenBaselineEpochSec = settings.seenBaselineEpochSec,
-        showNewLabel = settings.showNewVideoLabel,
-        newLabelDaysThreshold = settings.newVideoLabelDaysThreshold
-    )
+    val unwatchedCount = remember(
+        node,
+        settings.watchedVideoIds,
+        settings.seenBaselineEpochSec,
+        settings.showNewVideoLabel,
+        settings.newVideoLabelDaysThreshold
+    ) {
+        node.unwatchedVideoCount(
+            watchedVideoIds = settings.watchedVideoIds,
+            seenBaselineEpochSec = settings.seenBaselineEpochSec,
+            showNewLabel = settings.showNewVideoLabel,
+            newLabelDaysThreshold = settings.newVideoLabelDaysThreshold
+        )
+    }
 
     val countSegments = remember(node, settings.enabledFields) {
         buildList {
@@ -186,12 +194,20 @@ fun DirectoryFolderGridItem(
 ) {
     val palette = LocalExtendedPalette.current
     val isDark = palette.isDark
-    val unwatchedCount = node.unwatchedVideoCount(
-        watchedVideoIds = settings.watchedVideoIds,
-        seenBaselineEpochSec = settings.seenBaselineEpochSec,
-        showNewLabel = settings.showNewVideoLabel,
-        newLabelDaysThreshold = settings.newVideoLabelDaysThreshold
-    )
+    val unwatchedCount = remember(
+        node,
+        settings.watchedVideoIds,
+        settings.seenBaselineEpochSec,
+        settings.showNewVideoLabel,
+        settings.newVideoLabelDaysThreshold
+    ) {
+        node.unwatchedVideoCount(
+            watchedVideoIds = settings.watchedVideoIds,
+            seenBaselineEpochSec = settings.seenBaselineEpochSec,
+            showNewLabel = settings.showNewVideoLabel,
+            newLabelDaysThreshold = settings.newVideoLabelDaysThreshold
+        )
+    }
     val countSegments = remember(node) {
         buildList {
             if (node.directVideoCount > 0) {
@@ -286,13 +302,21 @@ fun FlatFolderRowItem(
 ) {
     val palette = LocalExtendedPalette.current
     val isDark = palette.isDark
-    val unwatchedCount = folder.videos.count {
-        it.isConsideredNew(
-            watchedVideoIds = settings.watchedVideoIds,
-            seenBaselineEpochSec = settings.seenBaselineEpochSec,
-            showNewLabel = settings.showNewVideoLabel,
-            newLabelDaysThreshold = settings.newVideoLabelDaysThreshold
-        )
+    val unwatchedCount = remember(
+        folder,
+        settings.watchedVideoIds,
+        settings.seenBaselineEpochSec,
+        settings.showNewVideoLabel,
+        settings.newVideoLabelDaysThreshold
+    ) {
+        folder.videos.count {
+            it.isConsideredNew(
+                watchedVideoIds = settings.watchedVideoIds,
+                seenBaselineEpochSec = settings.seenBaselineEpochSec,
+                showNewLabel = settings.showNewVideoLabel,
+                newLabelDaysThreshold = settings.newVideoLabelDaysThreshold
+            )
+        }
     }
 
     val countSegments = remember(folder, settings.enabledFields) {

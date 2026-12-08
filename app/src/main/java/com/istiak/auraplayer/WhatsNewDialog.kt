@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 
 /**
  * Liquid Glass `"What's New"` Post-Update Popup (`WhatsNewDialog.kt`):
@@ -251,11 +252,7 @@ fun WhatsNewDialog(
                                     .testTag("whats_new_notes_list")
                             ) {
                                 sections.forEach { section ->
-                                    val categoryAccent = when (section.category) {
-                                        ReleaseChangeCategory.NEW -> primary
-                                        ReleaseChangeCategory.IMPROVED -> colorScheme.tertiary
-                                        ReleaseChangeCategory.FIXED -> colorScheme.secondary
-                                    }
+                                    val categoryAccent = releaseCategoryAccentColor(section.category)
                                     Column(
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                         modifier = Modifier
@@ -316,6 +313,27 @@ fun WhatsNewDialog(
 }
 
 private val CHANGELOG_LEAD_SEPARATOR_REGEX = Regex("""(\s+—\s+|:\s+)""")
+
+/**
+ * Shared theme-adaptive category color mapping across [WhatsNewDialog], [LiquidGlassUpdateDialog],
+ * and [ChangelogScreen]:
+ * - [ReleaseChangeCategory.NEW] -> `MaterialTheme.colorScheme.primary` (or alert red when critical)
+ * - [ReleaseChangeCategory.IMPROVED] -> `MaterialTheme.colorScheme.tertiary`
+ * - [ReleaseChangeCategory.FIXED] -> High-contrast Emerald Green (`0xFF15803D` light / `0xFF4ADE80` dark)
+ */
+@Composable
+internal fun releaseCategoryAccentColor(
+    category: ReleaseChangeCategory,
+    isCritical: Boolean = false
+): Color {
+    val isDark = LocalExtendedPalette.current.isDark
+    val colorScheme = MaterialTheme.colorScheme
+    return when (category) {
+        ReleaseChangeCategory.NEW -> if (isCritical) Color(0xFFEF4444) else colorScheme.primary
+        ReleaseChangeCategory.IMPROVED -> colorScheme.tertiary
+        ReleaseChangeCategory.FIXED -> if (isDark) Color(0xFF4ADE80) else Color(0xFF15803D)
+    }
+}
 
 /**
  * Computes an adaptive base bullet font size in `sp` smoothly scaled between `11.sp` and `13.sp`:
@@ -443,7 +461,7 @@ internal fun DynamicChangelogBulletRow(
             descriptionColor = colorScheme.onSurfaceVariant
         )
     }
-    val dotTopOffset = ((resolvedLineHeight.value - 6f) / 2f).coerceAtLeast(4f).dp
+    val dotTopOffset = ((resolvedLineHeight.value - 5f) / 2f).coerceAtLeast(4f).dp
 
     Row(
         verticalAlignment = Alignment.Top,
@@ -452,7 +470,7 @@ internal fun DynamicChangelogBulletRow(
         Box(
             modifier = Modifier
                 .padding(top = dotTopOffset)
-                .size(6.dp)
+                .size(5.dp)
                 .clip(CircleShape)
                 .background(dotColor)
         )

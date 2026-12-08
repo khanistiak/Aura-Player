@@ -89,12 +89,15 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -105,6 +108,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import coil.ImageLoader
 import com.istiak.auraplayer.ui.components.ExpressivePullToRefreshBox
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
@@ -193,22 +197,32 @@ fun DirectoryBrowserScreen(
     val palette = LocalExtendedPalette.current
     val isDark = palette.isDark
     val isMultiSelectMode = selectedIds.isNotEmpty()
-    val isTreeMode = selectedTab == MainNavTab.HOME && settings.viewMode == LibraryViewMode.TREE
-    val isFolderMode = selectedTab == MainNavTab.HOME && settings.viewMode == LibraryViewMode.FOLDER
-    val isLibraryMode = selectedTab == MainNavTab.ALL_VIDEOS || settings.viewMode == LibraryViewMode.LIBRARY
+    val isHomeTabActive = selectedTab == MainNavTab.HOME
+    val isAllVideosTabActive = selectedTab == MainNavTab.ALL_VIDEOS
+    val isTreeMode = isHomeTabActive && settings.viewMode == LibraryViewMode.TREE
+    val isFolderMode = isHomeTabActive && settings.viewMode == LibraryViewMode.FOLDER
+    val isLibraryMode = isAllVideosTabActive || settings.viewMode == LibraryViewMode.LIBRARY
     val isGridLayout = settings.layoutMode == LibraryLayoutMode.GRID
 
-    val listState = rememberLazyListState()
-    val gridState = rememberLazyGridState()
+    val homeListState = rememberLazyListState()
+    val homeGridState = rememberLazyGridState()
+    val allVideosListState = rememberLazyListState()
+    val allVideosGridState = rememberLazyGridState()
+
+    val activeListState = if (isAllVideosTabActive) allVideosListState else homeListState
+    val activeGridState = if (isAllVideosTabActive) allVideosGridState else homeGridState
+
     val scrollLayout = rememberScrollAwareGlassLayout(
-        listState = listState,
+        listState = activeListState,
         defaultHeaderHeight = 68.dp,
         extraTopGap = 0.dp,
         bottomNavClearance = 124.dp,
-        gridState = gridState,
+        gridState = activeGridState,
         useGridState = isGridLayout,
         horizontalPadding = if (isGridLayout) 16.dp else 0.dp
     )
+    val homeBackdropState = if (isHomeTabActive) scrollLayout.backdropState else null
+    val homeContentLayer = if (isHomeTabActive) scrollLayout.contentGraphicsLayer else null
 
     var internalRefreshing by remember { mutableStateOf(false) }
     val effectiveRefreshing = isRefreshing || internalRefreshing
@@ -218,11 +232,17 @@ fun DirectoryBrowserScreen(
         ((isTreeMode && cleanTreePath.isNotEmpty()) ||
             (isFolderMode && selectedFlatFolderPath != null))
 
-    // Reset list/grid scroll position safely when switching folders or tabs so transitioning from a
-    // subfolder back to root never leaves LazyListState pointing at an out-of-range item index.
-    LaunchedEffect(cleanTreePath, selectedFlatFolderPath, selectedTab, selectedQuickFilter) {
-        runCatching { listState.scrollToItem(0) }
-        runCatching { gridState.scrollToItem(0) }
+    // Reset Home list/grid scroll position only when drilling into/out of a subfolder (preserving
+    // scroll position when switching between Home and All Videos tabs).
+    LaunchedEffect(cleanTreePath, selectedFlatFolderPath) {
+        runCatching { homeListState.scrollToItem(0) }
+        runCatching { homeGridState.scrollToItem(0) }
+    }
+    LaunchedEffect(selectedQuickFilter) {
+        runCatching { homeListState.scrollToItem(0) }
+        runCatching { homeGridState.scrollToItem(0) }
+        runCatching { allVideosListState.scrollToItem(0) }
+        runCatching { allVideosGridState.scrollToItem(0) }
     }
 
     // Enabled strictly when inside a subfolder (currentTreePath != rootPath / selectedFlatFolderPath != null)
@@ -486,9 +506,9 @@ fun DirectoryBrowserScreen(
             headerTopPadding = measuredHeaderTopDp,
             isAtTop = {
                 if (isGridLayout) {
-                    gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0
+                    activeGridState.firstVisibleItemIndex == 0 && activeGridState.firstVisibleItemScrollOffset == 0
                 } else {
-                    listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+                    activeListState.firstVisibleItemIndex == 0 && activeListState.firstVisibleItemScrollOffset == 0
                 }
             },
             indicatorTestTag = "pull_to_refresh_indicator",
@@ -496,14 +516,20 @@ fun DirectoryBrowserScreen(
                 .fillMaxSize()
                 .testTag("directory_pull_to_refresh_box")
         ) {
-            when {
-                isLibraryMode -> {
+            Box(modifier = Modifier.fillMaxSize()) {
+                // Keep All Videos tab mounted in memory with preserved allVideosListState/allVideosGridState
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .keepTabMountedVisibility(isVisible = isAllVideosTabActive)
+                        .testTag("all_videos_tab_container")
+                ) {
                     AllVideosScreen(
                         videos = filteredLibraryVideos,
                         isFilterActive = isFilterActive,
                         isGridLayout = isGridLayout,
-                        listState = listState,
-                        gridState = gridState,
+                        listState = allVideosListState,
+                        gridState = allVideosGridState,
                         scrollLayout = scrollLayout,
                         listContentPadding = listContentPadding,
                         settings = settings,
@@ -518,30 +544,67 @@ fun DirectoryBrowserScreen(
                         groupedLibraryResult = groupedLibraryResult,
                         onToggleGroupSeries = onToggleGroupSeries,
                         onOpenSeries = { series -> activeSeriesKey = series.seriesKey },
-                        continueWatchingItems = if (selectedTab == MainNavTab.HOME) continueWatchingItems else emptyList(),
+                        continueWatchingItems = emptyList(),
                         onResumeContinueWatching = onResumeContinueWatching,
-                        onDismissContinueWatching = onDismissContinueWatching
+                        onDismissContinueWatching = onDismissContinueWatching,
+                        recordBackdrop = isAllVideosTabActive
                     )
                 }
 
-                isFolderMode -> {
-                    if (activeFlatFolder != null) {
-                        if (isGridLayout) {
-                            LazyVerticalGrid(
-                                state = gridState,
-                                columns = GridCells.Adaptive(minSize = 165.dp),
-                                contentPadding = listContentPadding,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(14.dp),
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .recordFrostedBackdrop(
-                                        backdropState = scrollLayout.backdropState,
-                                        scrollableState = gridState,
-                                        contentLayerOverride = scrollLayout.contentGraphicsLayer
-                                    )
-                                    .testTag("flat_folder_videos_grid")
-                            ) {
+                // Keep Home tab mounted in memory with preserved homeListState/homeGridState
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .keepTabMountedVisibility(isVisible = isHomeTabActive)
+                        .testTag("home_tab_container")
+                ) {
+                    when (settings.viewMode) {
+                        LibraryViewMode.LIBRARY -> {
+                            AllVideosScreen(
+                                videos = filteredLibraryVideos,
+                                isFilterActive = isFilterActive,
+                                isGridLayout = isGridLayout,
+                                listState = homeListState,
+                                gridState = homeGridState,
+                                scrollLayout = scrollLayout,
+                                listContentPadding = listContentPadding,
+                                settings = settings,
+                                imageLoader = imageLoader,
+                                playbackProgress = playbackProgress,
+                                selectedIds = selectedIds,
+                                isMultiSelectMode = isMultiSelectMode,
+                                onToggleVideoSelection = onToggleVideoSelection,
+                                onToggleFolderSelection = onToggleFolderSelection,
+                                onPlayVideo = onPlayVideo,
+                                onOpenVideoMenu = onOpenVideoMenu,
+                                groupedLibraryResult = groupedLibraryResult,
+                                onToggleGroupSeries = onToggleGroupSeries,
+                                onOpenSeries = { series -> activeSeriesKey = series.seriesKey },
+                                continueWatchingItems = continueWatchingItems,
+                                onResumeContinueWatching = onResumeContinueWatching,
+                                onDismissContinueWatching = onDismissContinueWatching,
+                                recordBackdrop = isHomeTabActive
+                            )
+                        }
+
+                        LibraryViewMode.FOLDER -> {
+                            if (activeFlatFolder != null) {
+                                if (isGridLayout) {
+                                    LazyVerticalGrid(
+                                        state = homeGridState,
+                                        columns = GridCells.Adaptive(minSize = 165.dp),
+                                        contentPadding = listContentPadding,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .recordFrostedBackdrop(
+                                                backdropState = homeBackdropState,
+                                                scrollableState = homeGridState,
+                                                contentLayerOverride = homeContentLayer
+                                            )
+                                            .testTag("flat_folder_videos_grid")
+                                    ) {
                                 val flatResult = groupedFlatFolderResult ?: GroupedLibraryResult(emptyList(), 0)
                                 if (flatResult.detectedSeriesCount > 0) {
                                     item(
@@ -633,15 +696,15 @@ fun DirectoryBrowserScreen(
                             }
                         } else {
                             LazyColumn(
-                                state = listState,
+                                state = homeListState,
                                 contentPadding = scrollLayout.contentPadding,
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .recordFrostedBackdrop(
-                                        scrollLayout.backdropState,
-                                        listState,
-                                        scrollLayout.contentGraphicsLayer
+                                        homeBackdropState,
+                                        homeListState,
+                                        homeContentLayer
                                     )
                                     .testTag("flat_folder_videos_list")
                             ) {
@@ -735,7 +798,7 @@ fun DirectoryBrowserScreen(
                         }
                     } else if (isGridLayout) {
                         LazyVerticalGrid(
-                            state = gridState,
+                            state = homeGridState,
                             columns = GridCells.Adaptive(minSize = 155.dp),
                             contentPadding = listContentPadding,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -743,9 +806,9 @@ fun DirectoryBrowserScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .recordFrostedBackdrop(
-                                    backdropState = scrollLayout.backdropState,
-                                    scrollableState = gridState,
-                                    contentLayerOverride = scrollLayout.contentGraphicsLayer
+                                    backdropState = homeBackdropState,
+                                    scrollableState = homeGridState,
+                                    contentLayerOverride = homeContentLayer
                                 )
                                 .testTag("folders_grid")
                         ) {
@@ -790,16 +853,25 @@ fun DirectoryBrowserScreen(
                                 val onLongPressCallback = remember(folder, onToggleFolderSelection) {
                                     { onToggleFolderSelection(folder.videos) }
                                 }
-                                FlatFolderGridItem(
-                                    folder = folder,
-                                    unwatchedCount = folder.videos.count {
+                                val unwatchedCount = remember(
+                                    folder,
+                                    settings.watchedVideoIds,
+                                    settings.seenBaselineEpochSec,
+                                    settings.showNewVideoLabel,
+                                    settings.newVideoLabelDaysThreshold
+                                ) {
+                                    folder.videos.count {
                                         it.isConsideredNew(
                                             watchedVideoIds = settings.watchedVideoIds,
                                             seenBaselineEpochSec = settings.seenBaselineEpochSec,
                                             showNewLabel = settings.showNewVideoLabel,
                                             newLabelDaysThreshold = settings.newVideoLabelDaysThreshold
                                         )
-                                    },
+                                    }
+                                }
+                                FlatFolderGridItem(
+                                    folder = folder,
+                                    unwatchedCount = unwatchedCount,
                                     showFullNames = settings.showFullNames,
                                     isSelected = isFolderSelected,
                                     onClick = onClickCallback,
@@ -809,15 +881,15 @@ fun DirectoryBrowserScreen(
                         }
                     } else {
                         LazyColumn(
-                            state = listState,
+                            state = homeListState,
                             contentPadding = scrollLayout.contentPadding,
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier
                                 .fillMaxSize()
                                 .recordFrostedBackdrop(
-                                    scrollLayout.backdropState,
-                                    listState,
-                                    scrollLayout.contentGraphicsLayer
+                                    homeBackdropState,
+                                    homeListState,
+                                    homeContentLayer
                                 )
                                 .testTag("folders_list")
                         ) {
@@ -873,7 +945,7 @@ fun DirectoryBrowserScreen(
                     }
                 }
 
-                else -> {
+                LibraryViewMode.TREE -> {
                     // Hierarchical Tree View (Default)
                     val isAtRoot = currentTreePath.isEmpty()
                     val subFolders = currentNode.childFolders
@@ -881,7 +953,7 @@ fun DirectoryBrowserScreen(
 
                     if (isGridLayout) {
                         LazyVerticalGrid(
-                            state = gridState,
+                            state = homeGridState,
                             columns = GridCells.Adaptive(minSize = 160.dp),
                             contentPadding = listContentPadding,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -889,9 +961,9 @@ fun DirectoryBrowserScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .recordFrostedBackdrop(
-                                    backdropState = scrollLayout.backdropState,
-                                    scrollableState = gridState,
-                                    contentLayerOverride = scrollLayout.contentGraphicsLayer
+                                    backdropState = homeBackdropState,
+                                    scrollableState = homeGridState,
+                                    contentLayerOverride = homeContentLayer
                                 )
                                 .testTag(if (isAtRoot) "tree_root_grid" else "tree_directory_grid")
                         ) {
@@ -1072,15 +1144,15 @@ fun DirectoryBrowserScreen(
                         }
                     } else {
                         LazyColumn(
-                            state = listState,
+                            state = homeListState,
                             contentPadding = scrollLayout.contentPadding,
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                             modifier = Modifier
                                 .fillMaxSize()
                                 .recordFrostedBackdrop(
-                                    scrollLayout.backdropState,
-                                    listState,
-                                    scrollLayout.contentGraphicsLayer
+                                    homeBackdropState,
+                                    homeListState,
+                                    homeContentLayer
                                 )
                                 .testTag(if (isAtRoot) "tree_root_list" else "tree_directory_list")
                         ) {
@@ -1261,6 +1333,8 @@ fun DirectoryBrowserScreen(
                         }
                     }
                 }
+            }
+            }
             }
         }
 
@@ -1764,3 +1838,31 @@ fun VideoCodecInfoDialog(
         }
     )
 }
+
+private fun Modifier.keepTabMountedVisibility(isVisible: Boolean): Modifier = this
+    .zIndex(if (isVisible) 1f else 0f)
+    .graphicsLayer {
+        alpha = if (isVisible) 1f else 0f
+    }
+    .drawWithContent {
+        if (isVisible) {
+            drawContent()
+        }
+    }
+    .then(
+        if (!isVisible) {
+            Modifier
+                .clearAndSetSemantics { }
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            event.changes.forEach { it.consume() }
+                        }
+                    }
+                }
+        } else {
+            Modifier
+        }
+    )
+

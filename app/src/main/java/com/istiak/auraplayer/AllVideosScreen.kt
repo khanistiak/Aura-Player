@@ -71,9 +71,12 @@ fun AllVideosScreen(
     continueWatchingItems: List<ContinueWatchingItem> = emptyList(),
     onResumeContinueWatching: (ContinueWatchingItem) -> Unit = {},
     onDismissContinueWatching: (ContinueWatchingItem) -> Unit = {},
+    recordBackdrop: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val entries = groupedLibraryResult.entries
+    val effectiveBackdropState = if (recordBackdrop) scrollLayout.backdropState else null
+    val effectiveContentLayer = if (recordBackdrop) scrollLayout.contentGraphicsLayer else null
 
     if (isGridLayout) {
         LazyVerticalGrid(
@@ -85,9 +88,9 @@ fun AllVideosScreen(
             modifier = modifier
                 .fillMaxSize()
                 .recordFrostedBackdrop(
-                    backdropState = scrollLayout.backdropState,
+                    backdropState = effectiveBackdropState,
                     scrollableState = gridState,
-                    contentLayerOverride = scrollLayout.contentGraphicsLayer
+                    contentLayerOverride = effectiveContentLayer
                 )
                 .testTag("videos_grid")
         ) {
@@ -203,9 +206,9 @@ fun AllVideosScreen(
             modifier = modifier
                 .fillMaxSize()
                 .recordFrostedBackdrop(
-                    scrollLayout.backdropState,
+                    effectiveBackdropState,
                     listState,
-                    scrollLayout.contentGraphicsLayer
+                    effectiveContentLayer
                 )
                 .testTag("videos_list")
         ) {

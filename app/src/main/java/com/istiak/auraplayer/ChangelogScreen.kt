@@ -361,31 +361,77 @@ private fun ChangelogVersionCard(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Clean bullet rows with 6.dp primary circle dot
-        Column(
-            verticalArrangement = Arrangement.spacedBy(9.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            entry.highlights.forEach { highlight ->
-                Row(
-                    verticalAlignment = Alignment.Top,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .padding(top = 7.dp)
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(primary)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = highlight,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colorScheme.onSurfaceVariant,
-                        lineHeight = 20.sp,
-                        modifier = Modifier.weight(1f)
-                    )
+        // Categorized highlights with high-contrast Emerald Green for Fixed & 5.dp dots
+        if (entry.categorizedSections.isNotEmpty()) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                entry.categorizedSections.forEach { section ->
+                    val categoryAccent = releaseCategoryAccentColor(section.category)
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = section.category.label,
+                            color = categoryAccent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.4.sp,
+                            maxLines = 1
+                        )
+                        section.items.forEach { bullet ->
+                            DynamicChangelogBulletRow(
+                                bullet = bullet,
+                                dotColor = categoryAccent,
+                                baseFontSp = 13f,
+                                totalBulletCount = entry.highlights.size,
+                                overrideFontSize = 13.sp,
+                                overrideLineHeight = 18.5.sp
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(9.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                entry.highlights.forEach { highlight ->
+                    val inferredColor = when {
+                        highlight.startsWith("Fixed", ignoreCase = true) ||
+                            highlight.contains("Threshold", ignoreCase = true) ||
+                            highlight.contains("Fix", ignoreCase = true) ->
+                            releaseCategoryAccentColor(ReleaseChangeCategory.FIXED)
+                        highlight.startsWith("Improved", ignoreCase = true) ||
+                            highlight.startsWith("Polished", ignoreCase = true) ||
+                            highlight.startsWith("Faster", ignoreCase = true) ||
+                            highlight.startsWith("Smoother", ignoreCase = true) ->
+                            releaseCategoryAccentColor(ReleaseChangeCategory.IMPROVED)
+                        else -> primary
+                    }
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .padding(top = 7.5.dp)
+                                .size(5.dp)
+                                .clip(CircleShape)
+                                .background(inferredColor)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = highlight,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colorScheme.onSurfaceVariant,
+                            lineHeight = 20.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }

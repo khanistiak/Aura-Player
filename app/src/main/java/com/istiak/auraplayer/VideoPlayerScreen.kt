@@ -267,8 +267,10 @@ import com.istiak.auraplayer.ui.theme.PlayerHudGlassBorder
 import com.istiak.auraplayer.ui.theme.PlayerSeekPeriwinkle
 import com.istiak.auraplayer.ui.theme.PlayerVerticalSliderBg
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
@@ -454,6 +456,7 @@ fun VideoPlayerScreen(
     settings: AppSettingsState,
     initialSavedPositionMs: Long = 0L,
     forceResumeOnStart: Boolean = false,
+    isInPictureInPictureMode: Boolean = false,
     onSavePlaybackProgress: (VideoItem, Long, Long, Boolean) -> Unit,
     onSaveBrightnessPreference: (videoUriKey: String, brightness: Float) -> Unit = { _, _ -> },
     onOpenSettingsFromPlayer: () -> Unit = {},
@@ -663,12 +666,14 @@ fun VideoPlayerScreen(
     var activeVideoWidth by remember(currentVideo.id) { mutableIntStateOf(currentVideo.width) }
     var activeVideoHeight by remember(currentVideo.id) { mutableIntStateOf(currentVideo.height) }
     var activeVideoRotation by remember(currentVideo.id) { mutableIntStateOf(currentVideo.rotationDegrees) }
-    var isInPipMode by remember {
+    var localIsInPipMode by remember {
         mutableStateOf(
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
-                componentActivity?.isInPictureInPictureMode == true
+            isInPictureInPictureMode ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                    componentActivity?.isInPictureInPictureMode == true)
         )
     }
+    val isInPipMode = isInPictureInPictureMode || localIsInPipMode
     var detectedResolutionText by remember(currentVideo) {
         mutableStateOf(currentVideo.formattedResolution)
     }
@@ -943,6 +948,12 @@ fun VideoPlayerScreen(
         mutableFloatStateOf((curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 2.0f))
     }
 
+    val asyncPersistenceScope = remember {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    }
+    var hasExitedPlayer by remember { mutableStateOf(false) }
+    var hasCommittedInitialPlayerFrame by remember(currentVideo.id) { mutableStateOf(false) }
+
     fun persistCurrentVideoMemory(
         positionOverrideMs: Long? = null,
         isPlaybackEnded: Boolean = false
@@ -956,24 +967,29 @@ fun VideoPlayerScreen(
         val pos = rawPos.coerceAtLeast(0L)
         val effectiveEnded = isPlaybackEnded ||
             (positionOverrideMs == null && exoPlayer.playbackState == Player.STATE_ENDED)
+
+        // Synchronously update in-memory Continue Watching progress state on the spot (first frame)
         onSavePlaybackProgress(currentVideo, pos, effectiveDuration, effectiveEnded)
-        coroutineScope.launch {
+
+        val memorySnapshot = VideoPlaybackMemory(
+            videoId = currentVideo.id,
+            videoUri = currentVideo.uri.toString(),
+            resumePositionMs = pos,
+            selectedAudioGroupIndex = selectedAudioGroupIdx,
+            selectedAudioTrackIndex = selectedAudioTrackIdx,
+            selectedSubtitleGroupIndex = selectedSubtitleGroupIdx,
+            selectedSubtitleTrackIndex = selectedSubtitleTrackIdx,
+            areSubtitlesEnabled = areSubtitlesEnabled,
+            subtitleSyncOffsetMs = subtitleSyncOffsetMs,
+            scaleMode = scaleMode,
+            externalSubtitlePath = latestExternalSubPath
+        )
+        playbackMemoryRepository.updateMemoryInMemory(memorySnapshot)
+
+        // Persist asynchronously on Dispatchers.IO (using SharedPreferences.Editor.apply(), never blocking .commit())
+        asyncPersistenceScope.launch {
             withContext(NonCancellable) {
-                playbackMemoryRepository.saveMemory(
-                    VideoPlaybackMemory(
-                        videoId = currentVideo.id,
-                        videoUri = currentVideo.uri.toString(),
-                        resumePositionMs = pos,
-                        selectedAudioGroupIndex = selectedAudioGroupIdx,
-                        selectedAudioTrackIndex = selectedAudioTrackIdx,
-                        selectedSubtitleGroupIndex = selectedSubtitleGroupIdx,
-                        selectedSubtitleTrackIndex = selectedSubtitleTrackIdx,
-                        areSubtitlesEnabled = areSubtitlesEnabled,
-                        subtitleSyncOffsetMs = subtitleSyncOffsetMs,
-                        scaleMode = scaleMode,
-                        externalSubtitlePath = latestExternalSubPath
-                    )
-                )
+                playbackMemoryRepository.saveMemory(memorySnapshot)
             }
         }
     }
@@ -1136,12 +1152,14 @@ fun VideoPlayerScreen(
 
     DisposableEffect(audioFxBundle) {
         onDispose {
-            runCatching { audioFxBundle.equalizer?.release() }
-            runCatching { audioFxBundle.bassBoost?.release() }
-            runCatching { audioFxBundle.loudnessEnhancer?.release() }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                runCatching {
-                    (audioFxBundle.dynamicsProcessing as? DynamicsProcessing)?.release()
+            asyncPersistenceScope.launch {
+                runCatching { audioFxBundle.equalizer?.release() }
+                runCatching { audioFxBundle.bassBoost?.release() }
+                runCatching { audioFxBundle.loudnessEnhancer?.release() }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    runCatching {
+                        (audioFxBundle.dynamicsProcessing as? DynamicsProcessing)?.release()
+                    }
                 }
             }
         }
@@ -1515,6 +1533,31 @@ fun VideoPlayerScreen(
         }
     }
 
+    fun executePlayerExitImmediately() {
+        if (hasExitedPlayer) return
+        hasExitedPlayer = true
+        val lastPositionMs = (pendingResumePromptMs ?: exoPlayer.currentPosition).coerceAtLeast(0L)
+        val totalDurationMs = exoPlayer.duration.takeIf { it > 0L }
+            ?: durationMs.takeIf { it > 0L }
+            ?: currentVideo.durationMs.coerceAtLeast(0L)
+        val isEnded = exoPlayer.playbackState == Player.STATE_ENDED
+
+        // Detach surface & pause playback immediately so UI frame transitions with zero stall
+        exoPlayer.playWhenReady = false
+        activePlayerView?.player = null
+
+        // Update in-memory Continue Watching progress state on the spot & dispatch async Dispatchers.IO persistence
+        durationMs = totalDurationMs
+        persistCurrentVideoMemory(
+            positionOverrideMs = lastPositionMs,
+            isPlaybackEnded = isEnded
+        )
+
+        // Restore Portrait orientation & clear activePlayingVideo = null immediately on the first frame (<16ms)
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        onClosePlayer()
+    }
+
     suspend fun executeSleepTimerFadeAndExit() {
         if (isSleepFadeOutRunning) return
         isSleepFadeOutRunning = true
@@ -1529,20 +1572,32 @@ fun VideoPlayerScreen(
         exoPlayer.volume = if (isMuted) 0f else 1f
         sleepTimerSelection = SleepTimerSelection.Off
         sleepTimerRemainingSeconds = null
-        persistCurrentVideoMemory()
-        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        onClosePlayer()
+        executePlayerExitImmediately()
     }
 
-    // Apply configured 8-mode VideoOrientationMode on load and video dimension updates
-    fun applyConfiguredOrientation(videoW: Int, videoH: Int, rotationDegrees: Int = 0) {
+    // Apply configured 8-mode VideoOrientationMode after dark player surface has mounted
+    fun applyConfiguredOrientation(
+        videoW: Int,
+        videoH: Int,
+        rotationDegrees: Int = 0,
+        explicitTargetOrientation: Int? = null
+    ) {
+        if (hasExitedPlayer) return
         val act = activity ?: return
-        val targetOrientation = resolveTargetActivityOrientation(
+        val resolvedOrientation = explicitTargetOrientation ?: resolveTargetActivityOrientation(
             mode = settings.videoOrientationMode,
             width = videoW,
             height = videoH,
             rotationDegrees = rotationDegrees
         )
+        val targetOrientation = if (
+            settings.videoOrientationMode == VideoOrientationMode.VIDEO &&
+            resolvedOrientation == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        ) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            resolvedOrientation
+        }
         val normalizedRot = ((rotationDegrees % 360) + 360) % 360
         val isRotated90or270 = (normalizedRot == 90 || normalizedRot == 270)
         val effectiveWidth = if (isRotated90or270) videoH else videoW
@@ -1555,23 +1610,26 @@ fun VideoPlayerScreen(
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
             ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT,
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT -> false
-            else -> effectiveWidth > effectiveHeight
+            else -> effectiveWidth >= effectiveHeight
         }
-        act.requestedOrientation = targetOrientation
+        if (act.requestedOrientation != targetOrientation) {
+            act.requestedOrientation = targetOrientation
+        }
     }
 
-    var lastAppliedOrientationKey by remember {
-        mutableStateOf<Pair<Long, VideoOrientationMode>?>(null)
-    }
-    val currentOrientationKey = currentVideo.id to settings.videoOrientationMode
+    // Apply target orientation synchronously on the very first frame (zero artificial delay)
+    // so landscape videos open straight into landscape without a portrait flash.
+    var lastAppliedOrientationKey by remember { mutableStateOf<Pair<Long, VideoOrientationMode>?>(null) }
     SideEffect {
-        if (lastAppliedOrientationKey != currentOrientationKey) {
-            lastAppliedOrientationKey = currentOrientationKey
+        val orientationKey = currentVideo.id to settings.videoOrientationMode
+        if (!hasExitedPlayer && lastAppliedOrientationKey != orientationKey) {
+            lastAppliedOrientationKey = orientationKey
+            hasCommittedInitialPlayerFrame = true
             manualOrientationOverridden = false
             applyConfiguredOrientation(
-                videoW = currentVideo.width,
-                videoH = currentVideo.height,
-                rotationDegrees = currentVideo.rotationDegrees
+                videoW = activeVideoWidth.takeIf { it > 0 } ?: currentVideo.width,
+                videoH = activeVideoHeight.takeIf { it > 0 } ?: currentVideo.height,
+                rotationDegrees = activeVideoRotation
             )
         }
     }
@@ -1580,13 +1638,10 @@ fun VideoPlayerScreen(
         if (latestSettings.confirmBeforeLeavingPlayback) {
             showLeaveConfirmDialog = true
         } else {
-            persistCurrentVideoMemory()
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            onClosePlayer()
+            executePlayerExitImmediately()
         }
     }
 
-    // Android 14+ Predictive Back Gesture Animation: smoothly scales (1.0f -> 0.92f) + rounded corners
     var predictiveBackProgress by remember { mutableFloatStateOf(0f) }
     PredictiveBackHandler(enabled = true) { progress: Flow<BackEventCompat> ->
         try {
@@ -1634,7 +1689,9 @@ fun VideoPlayerScreen(
     )
 
     DisposableEffect(Unit) {
+        val previousDecorBg = activity?.window?.decorView?.background
         activity?.window?.let { win ->
+            win.decorView.setBackgroundColor(android.graphics.Color.BLACK)
             win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             WindowCompat.getInsetsController(win, localView).apply {
                 systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -1643,6 +1700,7 @@ fun VideoPlayerScreen(
         onDispose {
             activity?.window?.let { win ->
                 win.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                win.decorView.background = previousDecorBg
                 val lp = win.attributes
                 lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
                 win.attributes = lp
@@ -1652,7 +1710,7 @@ fun VideoPlayerScreen(
                     isAppearanceLightNavigationBars = !latestIsDarkTheme
                 }
             }
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
     }
 
@@ -1686,44 +1744,61 @@ fun VideoPlayerScreen(
         }
     }
 
-    // Track Activity PiP transitions to hide all overlays in PiP and restore HUD on exit
+    // Immediately collapse HUD & overlays when entering PiP and restore HUD cleanly on exit
+    var wasInPipBefore by remember { mutableStateOf(isInPipMode) }
+    LaunchedEffect(isInPictureInPictureMode) {
+        localIsInPipMode = isInPictureInPictureMode ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                componentActivity?.isInPictureInPictureMode == true)
+    }
+    LaunchedEffect(isInPipMode) {
+        if (isInPipMode) {
+            wasInPipBefore = true
+            activity?.window?.decorView?.setBackgroundColor(android.graphics.Color.BLACK)
+            isControlsVisible = false
+            isTemporary2xActive = false
+            activeDrawer = PlayerDrawerType.NONE
+            showSpeedBar = false
+            showSubtitleSyncBar = false
+            showDecoderDialog = false
+            showSleepTimerDialog = false
+            showInfoDialog = false
+            showRenameDialog = false
+            showOnlineSubtitleDialog = false
+            showDisplayInPlaybackDialog = false
+            showGesturesGuide = false
+            wasPlayingBeforeGesturesGuide = false
+            showLeaveConfirmDialog = false
+            leftEdgeVolumeVisible = false
+            isVolumeDragActive = false
+            rightEdgeBrightnessVisible = false
+            isBrightnessDragActive = false
+            centerBanner = null
+        } else if (wasInPipBefore) {
+            wasInPipBefore = false
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val hwFraction = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+            if (volumeFraction <= 1.0f || hwFraction < 0.99f) {
+                volumeFraction = hwFraction
+                isMuted = curVol == 0
+            }
+            isControlsVisible = true
+            lastInteractionTick++
+        }
+    }
+
+    // Track Activity PiP transitions directly as well for immediate local sync
     DisposableEffect(componentActivity) {
         if (componentActivity == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             onDispose {}
         } else {
             val consumer = Consumer<PictureInPictureModeChangedInfo> { info ->
                 val enteredPip = info.isInPictureInPictureMode
-                val wasInPip = isInPipMode
-                isInPipMode = enteredPip
+                localIsInPipMode = enteredPip
                 if (enteredPip) {
-                    isTemporary2xActive = false
-                    activeDrawer = PlayerDrawerType.NONE
-                    showSpeedBar = false
-                    showSubtitleSyncBar = false
-                    showDecoderDialog = false
-                    showSleepTimerDialog = false
-                    showInfoDialog = false
-                    showRenameDialog = false
-                    showOnlineSubtitleDialog = false
-                    showDisplayInPlaybackDialog = false
-                    showGesturesGuide = false
-                    wasPlayingBeforeGesturesGuide = false
-                    showLeaveConfirmDialog = false
-                    leftEdgeVolumeVisible = false
-                    isVolumeDragActive = false
-                    rightEdgeBrightnessVisible = false
-                    isBrightnessDragActive = false
-                    centerBanner = null
-                } else if (wasInPip) {
-                    val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                    val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                    val hwFraction = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
-                    if (volumeFraction <= 1.0f || hwFraction < 0.99f) {
-                        volumeFraction = hwFraction
-                        isMuted = curVol == 0
-                    }
-                    isControlsVisible = true
-                    lastInteractionTick++
+                    activity?.window?.decorView?.setBackgroundColor(android.graphics.Color.BLACK)
+                    isControlsVisible = false
                 }
             }
             componentActivity.addOnPictureInPictureModeChangedListener(consumer)
@@ -1821,12 +1896,14 @@ fun VideoPlayerScreen(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
-                    persistCurrentVideoMemory()
+                    if (!hasExitedPlayer) {
+                        persistCurrentVideoMemory()
+                    }
                 }
                 Lifecycle.Event.ON_STOP -> {
                     val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
                         activity?.isInPictureInPictureMode == true
-                    if (!inPip && !backgroundAudioActive) {
+                    if (!inPip && !backgroundAudioActive && !hasExitedPlayer) {
                         exoPlayer.pause()
                     }
                 }
@@ -1906,7 +1983,12 @@ fun VideoPlayerScreen(
                     activeVideoHeight = videoSize.height
                     activeVideoRotation = rot
                     detectedResolutionText = "${effectiveW}×${effectiveH}"
-                    if (!manualOrientationOverridden) {
+                    val initialDimensionsUnknown = latestCurrentVideo.width <= 0 || latestCurrentVideo.height <= 0
+                    if (initialDimensionsUnknown &&
+                        !manualOrientationOverridden &&
+                        hasCommittedInitialPlayerFrame &&
+                        !hasExitedPlayer
+                    ) {
                         applyConfiguredOrientation(
                             videoW = videoSize.width,
                             videoH = videoSize.height,
@@ -2058,9 +2140,19 @@ fun VideoPlayerScreen(
         exoPlayer.addListener(listener)
 
         onDispose {
-            latestPersistCurrentVideoMemory(null, exoPlayer.playbackState == Player.STATE_ENDED)
+            if (!hasExitedPlayer) {
+                latestPersistCurrentVideoMemory(null, exoPlayer.playbackState == Player.STATE_ENDED)
+            }
             exoPlayer.removeListener(listener)
-            exoPlayer.release()
+            activePlayerView?.player = null
+            exoPlayer.playWhenReady = false
+            // Release ExoPlayer asynchronously after the UI navigation frame commits so closing feels instant (<16ms)
+            Handler(Looper.getMainLooper()).post {
+                runCatching {
+                    exoPlayer.stop()
+                    exoPlayer.release()
+                }
+            }
         }
     }
 
@@ -2354,7 +2446,7 @@ fun VideoPlayerScreen(
     ) {
         val usesExoTextRendererDirectly = areSubtitlesEnabled &&
             selectedSubtitleTrack != null &&
-            (activeExternalCues == null || subtitleStyleConfig.useEmbeddedAssStyles || isInPipMode)
+            (activeExternalCues == null || subtitleStyleConfig.useEmbeddedAssStyles)
         if (!usesExoTextRendererDirectly) return@LaunchedEffect
         if (subtitleSyncOffsetMs == lastExoSyncedOffsetMs) return@LaunchedEffect
 
@@ -2491,27 +2583,18 @@ fun VideoPlayerScreen(
         }
     }
 
-    val predictiveScale = 1f - (0.08f * predictiveBackProgress) // 1.0f -> 0.92f
-    val predictiveAlpha = 1f - (0.18f * predictiveBackProgress)
-    val predictiveCorner = (24f * predictiveBackProgress).dp
-
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .graphicsLayer {
-                scaleX = predictiveScale
-                scaleY = predictiveScale
-                alpha = predictiveAlpha
-                shape = RoundedCornerShape(predictiveCorner)
-                clip = predictiveBackProgress > 0.01f
-            }
             .testTag("video_player_screen")
     ) {
         // Hardware/FFmpeg Accelerated PlayerView with Subtitle Customization & Pinch-to-Zoom scaling
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
+                    setBackgroundColor(android.graphics.Color.BLACK)
+                    setShutterBackgroundColor(android.graphics.Color.BLACK)
                     useController = false
                     resizeMode = scaleMode.resizeMode
                     player = exoPlayer
@@ -2521,6 +2604,8 @@ fun VideoPlayerScreen(
             },
             update = { playerView ->
                 activePlayerView = playerView
+                playerView.setBackgroundColor(android.graphics.Color.BLACK)
+                playerView.setShutterBackgroundColor(android.graphics.Color.BLACK)
                 playerView.player = exoPlayer
                 playerView.resizeMode = if (isInPipMode) {
                     AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -2536,13 +2621,17 @@ fun VideoPlayerScreen(
                     translationY = effectivePan.y
                 }
                 playerView.subtitleView?.apply {
-                    val showNativeSubView = areSubtitlesEnabled &&
-                        (isInPipMode || subtitleStyleConfig.useEmbeddedAssStyles)
+                    val showNativeSubView = areSubtitlesEnabled && subtitleStyleConfig.useEmbeddedAssStyles
                     visibility = if (showNativeSubView) android.view.View.VISIBLE else android.view.View.GONE
                     setApplyEmbeddedStyles(subtitleStyleConfig.useEmbeddedAssStyles)
-                    setApplyEmbeddedFontSizes(subtitleStyleConfig.useEmbeddedAssStyles)
-                    setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleStyleConfig.effectiveTextSizeSp)
-                    setBottomPaddingFraction(subtitleStyleConfig.bottomMarginFraction)
+                    setApplyEmbeddedFontSizes(if (isInPipMode) false else subtitleStyleConfig.useEmbeddedAssStyles)
+                    setFixedTextSize(
+                        TypedValue.COMPLEX_UNIT_SP,
+                        if (isInPipMode) 10f else subtitleStyleConfig.effectiveTextSizeSp
+                    )
+                    setBottomPaddingFraction(
+                        if (isInPipMode) 0.04f else subtitleStyleConfig.bottomMarginFraction
+                    )
                     val edgeType = when {
                         subtitleStyleConfig.borderEnabled -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
                         subtitleStyleConfig.dropShadowEnabled -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
@@ -2903,9 +2992,11 @@ fun VideoPlayerScreen(
             }
         )
 
+        // Immediately unmount all HUD overlays when in PiP mode (zero fade-out linger or flash)
+        if (!isInPipMode) {
         // Multi-x Press-and-Hold Floating Pill (`2.0x ▶▶`) near top center of screen
         AnimatedVisibility(
-            visible = !isInPipMode && isTemporary2xActive,
+            visible = isTemporary2xActive,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -3990,6 +4081,14 @@ fun VideoPlayerScreen(
                     val onPipClick: () -> Unit = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity != null) {
                             try {
+                                activity.window.decorView.setBackgroundColor(android.graphics.Color.BLACK)
+                                isControlsVisible = false
+                                isTemporary2xActive = false
+                                activeDrawer = PlayerDrawerType.NONE
+                                showSpeedBar = false
+                                showSubtitleSyncBar = false
+                                centerBanner = null
+                                localIsInPipMode = true
                                 val pipParams = buildPlayerPictureInPictureParams(
                                     context = context,
                                     width = activeVideoWidth,
@@ -3998,14 +4097,20 @@ fun VideoPlayerScreen(
                                     isPlaying = isPlaying,
                                     autoEnterEnabled = isPlaying && !isScreenLocked && settings.backgroundAudioOrPipOnHome
                                 )
-                                activity.enterPictureInPictureMode(pipParams)
+                                val entered = activity.enterPictureInPictureMode(pipParams)
+                                if (!entered) {
+                                    localIsInPipMode = componentActivity?.isInPictureInPictureMode == true
+                                    isControlsVisible = true
+                                }
                             } catch (_: Exception) {
+                                localIsInPipMode = componentActivity?.isInPictureInPictureMode == true
+                                isControlsVisible = true
                                 showCenterToast("PiP Mode Requested")
                             }
                         } else {
                             showCenterToast("PiP requires Android 8.0+")
+                            lastInteractionTick++
                         }
-                        lastInteractionTick++
                     }
                     val onScaleModeClick: () -> Unit = {
                         val modes = PlayerScaleMode.entries
@@ -4805,13 +4910,11 @@ fun VideoPlayerScreen(
                         onDeleteVideo = {
                             activeDrawer = PlayerDrawerType.NONE
                             onDeleteVideoFromPlayer(currentVideo)
-                            onClosePlayer()
+                            executePlayerExitImmediately()
                         },
                         onOpenSettings = {
                             activeDrawer = PlayerDrawerType.NONE
-                            persistCurrentVideoMemory()
-                            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                            onClosePlayer()
+                            executePlayerExitImmediately()
                             onOpenSettingsFromPlayer()
                         },
                         onClose = {
@@ -4837,6 +4940,7 @@ fun VideoPlayerScreen(
 
                 PlayerDrawerType.NONE -> Unit
             }
+        }
         }
     }
 
@@ -4982,9 +5086,7 @@ fun VideoPlayerScreen(
                 Button(
                     onClick = {
                         showLeaveConfirmDialog = false
-                        persistCurrentVideoMemory()
-                        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                        onClosePlayer()
+                        executePlayerExitImmediately()
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color(0xFF2563EB),

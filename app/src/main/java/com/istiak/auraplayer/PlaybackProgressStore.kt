@@ -7,13 +7,19 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 private val Context.playbackProgressDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "aura_playback_progress"
@@ -22,6 +28,8 @@ private val Context.playbackProgressDataStore: DataStore<Preferences> by prefere
 const val WATCHED_COMPLETION_THRESHOLD_RATIO = 0.95f
 const val WATCHED_FINAL_SECONDS_LONG_VIDEO_MS = 15_000L
 const val LONG_VIDEO_MIN_DURATION_MS = 300_000L
+
+private val canonicalPathCache = ConcurrentHashMap<String, String>()
 
 /**
  * Strict fully-watched threshold:
@@ -148,8 +156,8 @@ data class PlaybackProgressSnapshot(
     ): List<ContinueWatchingItem> {
         if (videos.isEmpty() || progressByKey.isEmpty() || maxCount <= 0) return emptyList()
         return videos.mapNotNull { video ->
-            if (!video.stillExistsOnStorage()) return@mapNotNull null
             val entry = findProgress(video) ?: return@mapNotNull null
+            if (!video.stillExistsOnStorage()) return@mapNotNull null
             val savedPosMs = entry.savedPositionMs
             val durationMs = entry.totalDurationMs.takeIf { it > 0L } ?: video.durationMs
             if (durationMs <= 0L || savedPosMs <= 5_000L || savedPosMs >= durationMs) {
@@ -207,15 +215,22 @@ fun VideoItem.effectiveCanonicalPath(): String? {
         ?: vaultFilePath?.trim()?.takeIf { it.isNotEmpty() }
         ?: uri.path?.takeIf { uri.scheme == "file" && it.isNotBlank() }
     return raw?.let { candidate ->
-        runCatching { File(candidate).canonicalPath }.getOrElse { candidate }
+        canonicalPathCache[candidate] ?: runCatching {
+            File(candidate).canonicalPath
+        }.getOrElse { candidate }.also { resolved ->
+            canonicalPathCache[candidate] = resolved
+        }
     }
 }
 
 /**
- * Jetpack DataStore repository tracking:
+ * In-memory + SharedPreferences + Jetpack DataStore repository tracking:
  * - The single most recently played video (`lastPlayedVideoUri`, `lastPlayedFilePath`, `lastPlayedVideoId`)
  * - Per-video `savedPositionMs` and `totalDurationMs` keyed by canonical file path / URI so
  *   watch progress bars and Aura Blue last-played highlights stay synchronized across Home and All Videos.
+ * - Updates the in-memory `StateFlow` immediately (<1ms) on player exit so `Continue Watching`
+ *   reflects the new timestamp on the very first frame, then persists asynchronously on `Dispatchers.IO`
+ *   using `SharedPreferences.Editor.apply()` (never `.commit()`).
  */
 class PlaybackProgressStore(private val context: Context) {
 
@@ -224,27 +239,80 @@ class PlaybackProgressStore(private val context: Context) {
         val LAST_PLAYED_PATH = stringPreferencesKey("last_played_file_path")
         val LAST_PLAYED_ID = longPreferencesKey("last_played_video_id")
         val PROGRESS_MAP_JSON = stringPreferencesKey("video_progress_map_json")
+
+        const val PREF_NAME = "aura_playback_progress_fast_cache"
+        const val PREF_LAST_PLAYED_URI = "last_played_video_uri"
+        const val PREF_LAST_PLAYED_PATH = "last_played_file_path"
+        const val PREF_LAST_PLAYED_ID = "last_played_video_id"
+        const val PREF_PROGRESS_MAP_JSON = "video_progress_map_json"
     }
 
-    val progressFlow: Flow<PlaybackProgressSnapshot> = context.playbackProgressDataStore.data.map { prefs ->
-        PlaybackProgressSnapshot(
-            lastPlayedVideoUri = prefs[Keys.LAST_PLAYED_URI]?.takeIf { it.isNotBlank() },
-            lastPlayedFilePath = prefs[Keys.LAST_PLAYED_PATH]?.takeIf { it.isNotBlank() },
-            lastPlayedVideoId = prefs[Keys.LAST_PLAYED_ID] ?: -1L,
-            progressByKey = parseProgressJson(prefs[Keys.PROGRESS_MAP_JSON])
-        )
+    private val fastPrefs = context.applicationContext.getSharedPreferences(
+        Keys.PREF_NAME,
+        Context.MODE_PRIVATE
+    )
+
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _progressStateFlow = MutableStateFlow(loadInitialSnapshotFromFastPrefs())
+    val progressFlow: StateFlow<PlaybackProgressSnapshot> = _progressStateFlow.asStateFlow()
+
+    val currentSnapshot: PlaybackProgressSnapshot
+        get() = _progressStateFlow.value
+
+    init {
+        ioScope.launch {
+            context.playbackProgressDataStore.data.collectLatest { prefs ->
+                val dsSnapshot = PlaybackProgressSnapshot(
+                    lastPlayedVideoUri = prefs[Keys.LAST_PLAYED_URI]?.takeIf { it.isNotBlank() },
+                    lastPlayedFilePath = prefs[Keys.LAST_PLAYED_PATH]?.takeIf { it.isNotBlank() },
+                    lastPlayedVideoId = prefs[Keys.LAST_PLAYED_ID] ?: -1L,
+                    progressByKey = parseProgressJson(prefs[Keys.PROGRESS_MAP_JSON])
+                )
+                val current = _progressStateFlow.value
+                if (dsSnapshot.progressByKey.isNotEmpty() || current.progressByKey.isEmpty()) {
+                    // Merge so newer in-memory optimistic entries are never overwritten by older disk emissions
+                    val mergedMap = LinkedHashMap<String, VideoPlaybackProgress>(dsSnapshot.progressByKey)
+                    current.progressByKey.forEach { (key, memEntry) ->
+                        val dsEntry = mergedMap[key]
+                        if (dsEntry == null || memEntry.updatedAtMs >= dsEntry.updatedAtMs) {
+                            mergedMap[key] = memEntry
+                        }
+                    }
+                    _progressStateFlow.value = PlaybackProgressSnapshot(
+                        lastPlayedVideoUri = current.lastPlayedVideoUri ?: dsSnapshot.lastPlayedVideoUri,
+                        lastPlayedFilePath = current.lastPlayedFilePath ?: dsSnapshot.lastPlayedFilePath,
+                        lastPlayedVideoId = if (current.lastPlayedVideoId > 0L) current.lastPlayedVideoId else dsSnapshot.lastPlayedVideoId,
+                        progressByKey = mergedMap
+                    )
+                }
+            }
+        }
     }
 
-    suspend fun getSnapshot(): PlaybackProgressSnapshot = withContext(Dispatchers.IO) {
-        progressFlow.first()
+    private fun loadInitialSnapshotFromFastPrefs(): PlaybackProgressSnapshot {
+        return runCatching {
+            PlaybackProgressSnapshot(
+                lastPlayedVideoUri = fastPrefs.getString(Keys.PREF_LAST_PLAYED_URI, null)?.takeIf { it.isNotBlank() },
+                lastPlayedFilePath = fastPrefs.getString(Keys.PREF_LAST_PLAYED_PATH, null)?.takeIf { it.isNotBlank() },
+                lastPlayedVideoId = fastPrefs.getLong(Keys.PREF_LAST_PLAYED_ID, -1L),
+                progressByKey = parseProgressJson(fastPrefs.getString(Keys.PREF_PROGRESS_MAP_JSON, null))
+            )
+        }.getOrDefault(PlaybackProgressSnapshot())
     }
 
-    suspend fun saveProgress(
+    suspend fun getSnapshot(): PlaybackProgressSnapshot = _progressStateFlow.value
+
+    /**
+     * Immediately updates the in-memory `Continue Watching` progress state on the spot (0ms, first frame)
+     * without blocking on any disk I/O.
+     */
+    fun updateProgressOptimistically(
         video: VideoItem,
         savedPositionMs: Long,
         totalDurationMs: Long,
         isPlaybackEnded: Boolean = false
-    ) = withContext(Dispatchers.IO) {
+    ): PlaybackProgressSnapshot {
         val uriString = video.uri.toString()
         val canonicalPath = video.effectiveCanonicalPath()
         val effectiveDurationMs = totalDurationMs.takeIf { it > 0L } ?: video.durationMs.coerceAtLeast(0L)
@@ -264,57 +332,114 @@ class PlaybackProgressStore(private val context: Context) {
         val nowMs = System.currentTimeMillis()
         val primaryKey = canonicalStorageKey(uriString, canonicalPath)
 
-        context.playbackProgressDataStore.edit { prefs ->
-            prefs[Keys.LAST_PLAYED_URI] = uriString
-            if (canonicalPath != null) {
-                prefs[Keys.LAST_PLAYED_PATH] = canonicalPath
-            } else {
-                prefs.remove(Keys.LAST_PLAYED_PATH)
-            }
-            prefs[Keys.LAST_PLAYED_ID] = video.id
+        val current = _progressStateFlow.value
+        val updatedMap = current.progressByKey.toMutableMap()
+        if (canonicalPath != null) {
+            updatedMap.remove(uriStorageKey(uriString))
+        }
+        updatedMap[primaryKey] = VideoPlaybackProgress(
+            videoUri = uriString,
+            filePath = canonicalPath,
+            videoId = video.id,
+            savedPositionMs = normalizedPosMs,
+            totalDurationMs = effectiveDurationMs,
+            updatedAtMs = nowMs,
+            isWatched = reachedWatched
+        )
+        val updatedSnapshot = PlaybackProgressSnapshot(
+            lastPlayedVideoUri = uriString,
+            lastPlayedFilePath = canonicalPath,
+            lastPlayedVideoId = video.id,
+            progressByKey = updatedMap
+        )
+        _progressStateFlow.value = updatedSnapshot
+        return updatedSnapshot
+    }
 
-            val currentMap = parseProgressJson(prefs[Keys.PROGRESS_MAP_JSON]).toMutableMap()
-            if (canonicalPath != null) {
-                currentMap.remove(uriStorageKey(uriString))
+    /**
+     * Updates in-memory state immediately and persists to storage asynchronously on `Dispatchers.IO`
+     * using `SharedPreferences.Editor.apply()` (never `.commit()`) and DataStore.
+     */
+    suspend fun saveProgress(
+        video: VideoItem,
+        savedPositionMs: Long,
+        totalDurationMs: Long,
+        isPlaybackEnded: Boolean = false
+    ) {
+        val updatedSnapshot = updateProgressOptimistically(
+            video = video,
+            savedPositionMs = savedPositionMs,
+            totalDurationMs = totalDurationMs,
+            isPlaybackEnded = isPlaybackEnded
+        )
+        withContext(Dispatchers.IO) {
+            val serializedJson = serializeProgressJson(updatedSnapshot.progressByKey)
+            fastPrefs.edit()
+                .putString(Keys.PREF_LAST_PLAYED_URI, updatedSnapshot.lastPlayedVideoUri ?: "")
+                .putString(Keys.PREF_LAST_PLAYED_PATH, updatedSnapshot.lastPlayedFilePath ?: "")
+                .putLong(Keys.PREF_LAST_PLAYED_ID, updatedSnapshot.lastPlayedVideoId)
+                .putString(Keys.PREF_PROGRESS_MAP_JSON, serializedJson)
+                .apply()
+
+            context.playbackProgressDataStore.edit { prefs ->
+                if (!updatedSnapshot.lastPlayedVideoUri.isNullOrBlank()) {
+                    prefs[Keys.LAST_PLAYED_URI] = updatedSnapshot.lastPlayedVideoUri
+                }
+                if (updatedSnapshot.lastPlayedFilePath != null) {
+                    prefs[Keys.LAST_PLAYED_PATH] = updatedSnapshot.lastPlayedFilePath
+                } else {
+                    prefs.remove(Keys.LAST_PLAYED_PATH)
+                }
+                prefs[Keys.LAST_PLAYED_ID] = updatedSnapshot.lastPlayedVideoId
+                prefs[Keys.PROGRESS_MAP_JSON] = serializedJson
             }
-            currentMap[primaryKey] = VideoPlaybackProgress(
-                videoUri = uriString,
-                filePath = canonicalPath,
-                videoId = video.id,
-                savedPositionMs = normalizedPosMs,
-                totalDurationMs = effectiveDurationMs,
-                updatedAtMs = nowMs,
-                isWatched = reachedWatched
-            )
-            prefs[Keys.PROGRESS_MAP_JSON] = serializeProgressJson(currentMap)
         }
     }
 
-    suspend fun clearProgress(video: VideoItem) = withContext(Dispatchers.IO) {
+    suspend fun clearProgress(video: VideoItem) {
         val uriString = video.uri.toString()
         val canonicalPath = video.effectiveCanonicalPath()
         val primaryKey = canonicalStorageKey(uriString, canonicalPath)
         val uriKey = uriStorageKey(uriString)
 
-        context.playbackProgressDataStore.edit { prefs ->
-            val currentMap = parseProgressJson(prefs[Keys.PROGRESS_MAP_JSON]).toMutableMap()
-            currentMap.remove(primaryKey)
-            currentMap.remove(uriKey)
-            val keysToRemove = currentMap.entries.filter { (_, entry) ->
-                (canonicalPath != null && entry.filePath == canonicalPath) ||
-                    entry.videoUri == uriString ||
-                    (video.id > 0L && entry.videoId == video.id)
-            }.map { it.key }
-            keysToRemove.forEach { currentMap.remove(it) }
-            prefs[Keys.PROGRESS_MAP_JSON] = serializeProgressJson(currentMap)
+        val current = _progressStateFlow.value
+        val currentMap = current.progressByKey.toMutableMap()
+        currentMap.remove(primaryKey)
+        currentMap.remove(uriKey)
+        val keysToRemove = currentMap.entries.filter { (_, entry) ->
+            (canonicalPath != null && entry.filePath == canonicalPath) ||
+                entry.videoUri == uriString ||
+                (video.id > 0L && entry.videoId == video.id)
+        }.map { it.key }
+        keysToRemove.forEach { currentMap.remove(it) }
 
-            val lastMatchesUri = prefs[Keys.LAST_PLAYED_URI] == uriString
-            val lastMatchesPath = canonicalPath != null && prefs[Keys.LAST_PLAYED_PATH] == canonicalPath
-            val lastMatchesId = video.id > 0L && prefs[Keys.LAST_PLAYED_ID] == video.id
-            if (lastMatchesUri || lastMatchesPath || lastMatchesId) {
-                prefs.remove(Keys.LAST_PLAYED_URI)
-                prefs.remove(Keys.LAST_PLAYED_PATH)
-                prefs.remove(Keys.LAST_PLAYED_ID)
+        val lastMatchesUri = current.lastPlayedVideoUri == uriString
+        val lastMatchesPath = canonicalPath != null && current.lastPlayedFilePath == canonicalPath
+        val lastMatchesId = video.id > 0L && current.lastPlayedVideoId == video.id
+        val updatedSnapshot = PlaybackProgressSnapshot(
+            lastPlayedVideoUri = if (lastMatchesUri || lastMatchesPath || lastMatchesId) null else current.lastPlayedVideoUri,
+            lastPlayedFilePath = if (lastMatchesUri || lastMatchesPath || lastMatchesId) null else current.lastPlayedFilePath,
+            lastPlayedVideoId = if (lastMatchesUri || lastMatchesPath || lastMatchesId) -1L else current.lastPlayedVideoId,
+            progressByKey = currentMap
+        )
+        _progressStateFlow.value = updatedSnapshot
+
+        withContext(Dispatchers.IO) {
+            val serializedJson = serializeProgressJson(updatedSnapshot.progressByKey)
+            fastPrefs.edit()
+                .putString(Keys.PREF_LAST_PLAYED_URI, updatedSnapshot.lastPlayedVideoUri ?: "")
+                .putString(Keys.PREF_LAST_PLAYED_PATH, updatedSnapshot.lastPlayedFilePath ?: "")
+                .putLong(Keys.PREF_LAST_PLAYED_ID, updatedSnapshot.lastPlayedVideoId)
+                .putString(Keys.PREF_PROGRESS_MAP_JSON, serializedJson)
+                .apply()
+
+            context.playbackProgressDataStore.edit { prefs ->
+                prefs[Keys.PROGRESS_MAP_JSON] = serializedJson
+                if (lastMatchesUri || lastMatchesPath || lastMatchesId) {
+                    prefs.remove(Keys.LAST_PLAYED_URI)
+                    prefs.remove(Keys.LAST_PLAYED_PATH)
+                    prefs.remove(Keys.LAST_PLAYED_ID)
+                }
             }
         }
     }

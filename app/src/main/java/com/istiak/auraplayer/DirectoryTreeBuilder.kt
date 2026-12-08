@@ -13,10 +13,10 @@ data class DirectoryNode(
     val latestDateAddedSec: Long = 0L,
     val allRecursiveVideos: List<VideoItem> = emptyList()
 ) {
-    val immediateFolderCount: Int get() = childFolders.size
-    val directVideoCount: Int get() = directVideos.size
-    val formattedRecursiveSize: String get() = formatFileSize(recursiveSizeBytes)
-    val formattedRecursiveDuration: String get() = formatFolderDurationCompact(recursiveDurationMs)
+    val immediateFolderCount: Int = childFolders.size
+    val directVideoCount: Int = directVideos.size
+    val formattedRecursiveSize: String = formatFileSize(recursiveSizeBytes)
+    val formattedRecursiveDuration: String = formatFolderDurationCompact(recursiveDurationMs)
 
     fun unwatchedVideoCount(
         watchedVideoIds: Set<Long>,

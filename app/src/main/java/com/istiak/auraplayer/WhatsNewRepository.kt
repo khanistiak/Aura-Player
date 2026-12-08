@@ -55,7 +55,8 @@ data class VersionReleaseEntry(
     val headline: String,
     val releaseDate: String,
     val highlights: List<String>,
-    val isCurrent: Boolean = false
+    val isCurrent: Boolean = false,
+    val categorizedSections: List<CategorizedReleaseSection> = emptyList()
 )
 
 /**
@@ -212,12 +213,9 @@ class WhatsNewRepository(context: Context) {
         currentVersion: String = BuildConfig.VERSION_NAME
     ): List<VersionReleaseEntry> {
         val cachedNotes = readCachedNotes(currentVersion)
-        val cachedBullets = cachedNotes
-            .map { it.toChangelogBullet() }
-            .filter { it.isNotBlank() }
         return buildStructuredVersionHistory(
             currentVersion = currentVersion,
-            latestHighlightsOverride = cachedBullets.takeIf { it.isNotEmpty() }
+            latestNotesOverride = cachedNotes.takeIf { it.isNotEmpty() }
         )
     }
 
@@ -230,36 +228,47 @@ class WhatsNewRepository(context: Context) {
         currentVersion: String = BuildConfig.VERSION_NAME
     ): List<VersionReleaseEntry> {
         val fetchedAll = fetchAllReleaseNotes(currentVersion)
-        val mergedBullets = fetchedAll
-            .map { it.toChangelogBullet() }
-            .filter { it.isNotBlank() }
         return buildStructuredVersionHistory(
             currentVersion = currentVersion,
-            latestHighlightsOverride = mergedBullets.takeIf { it.isNotEmpty() }
+            latestNotesOverride = fetchedAll.takeIf { it.isNotEmpty() }
         )
     }
 
     private fun buildStructuredVersionHistory(
         currentVersion: String,
-        latestHighlightsOverride: List<String>? = null
+        latestNotesOverride: List<ReleaseNote>? = null
     ): List<VersionReleaseEntry> {
         val cleanCurrent = AppUpdateManager.stripLeadingV(currentVersion)
             .ifEmpty { FALLBACK_VERSION_NAME }
 
-        val fallbackCurrentHighlights = defaultFallbackNotes
+        val resolvedCurrentNotes = latestNotesOverride?.takeIf { it.isNotEmpty() }
+            ?: defaultFallbackNotes
+        val currentSections = groupNotesByCategory(resolvedCurrentNotes)
+        val currentHighlights = resolvedCurrentNotes
             .map { it.toChangelogBullet() }
             .filter { it.isNotBlank() }
 
         val currentRelease = VersionReleaseEntry(
             version = cleanCurrent,
-            headline = "Background Aura Share & Changelog Polish",
+            headline = "Instant Landscape Launch & PiP Polish",
             releaseDate = "December 2026",
-            highlights = latestHighlightsOverride?.takeIf { it.isNotEmpty() }
-                ?: fallbackCurrentHighlights,
-            isCurrent = true
+            highlights = currentHighlights,
+            isCurrent = true,
+            categorizedSections = currentSections
         )
 
         val pastReleases = listOf(
+            VersionReleaseEntry(
+                version = "3.0.1",
+                headline = "Background Aura Share & Changelog Polish",
+                releaseDate = "December 2026",
+                highlights = listOf(
+                    "Background Aura Share transfers stay active while browsing other apps.",
+                    "Improved What's New dialog layout and structured changelog cards.",
+                    "Refined Player Picture-in-Picture transitions and resume stability."
+                ),
+                isCurrent = false
+            ),
             VersionReleaseEntry(
                 version = "3.0.0",
                 headline = "Aura Share, Frame Preview & Night Mode Audio",
@@ -367,7 +376,7 @@ class WhatsNewRepository(context: Context) {
     }
 
     companion object {
-        const val FALLBACK_VERSION_NAME = "3.0.1"
+        const val FALLBACK_VERSION_NAME = "3.0.5"
         private const val PREFS_NAME = "aura_whats_new_prefs"
         const val KEY_LAST_SEEN_CHANGELOG_VERSION = "last_seen_changelog_version"
         private const val KEY_CACHED_NOTES_PREFIX = "cached_release_notes_v3_"
@@ -446,7 +455,10 @@ class WhatsNewRepository(context: Context) {
             "verification",
             "hashes",
             "how to",
-            "upgrade instructions"
+            "upgrade instructions",
+            "instructions",
+            "assets",
+            "apk"
         )
 
         private val DISCARD_KEYWORDS = listOf(
@@ -470,7 +482,7 @@ class WhatsNewRepository(context: Context) {
         private val HEADING_PREFIX_REGEX = Regex("^#+\\s*")
         private val BOLD_ONLY_HEADER_REGEX = Regex("^\\*\\*[^*]{2,64}\\*\\*:?$")
         private val NUMBERED_STEP_REGEX = Regex("^\\d+[.)]\\s+")
-        private val HORIZONTAL_RULE_REGEX = Regex("^[-*_]{3,}$")
+        private val HORIZONTAL_RULE_REGEX = Regex("^[-*_═─\\s]{3,}$")
         private val HTML_TAG_REGEX = Regex("</?[a-zA-Z][^>]*>|<!--.*?-->")
         private val MARKDOWN_TABLE_ROW_REGEX = Regex("^\\|.*\\|$|^\\s*:?-{2,}:?\\s*(\\|\\s*:?-{2,}:?\\s*)+$")
         private val URL_REGEX = Regex("(?i)(https?://|www\\.)\\S+")
@@ -510,20 +522,25 @@ class WhatsNewRepository(context: Context) {
 
         /**
          * Groups a list of [ReleaseNote] entries into clean, non-empty categorized sections
-         * ordered as `New`, `Improved`, and `Fixed`.
+         * ordered as `New`, `Improved`, and `Fixed`, optionally capping items per category.
          */
-        fun groupNotesByCategory(notes: List<ReleaseNote>): List<CategorizedReleaseSection> {
+        fun groupNotesByCategory(
+            notes: List<ReleaseNote>,
+            maxItemsPerCategory: Int = Int.MAX_VALUE
+        ): List<CategorizedReleaseSection> {
             val source = notes.ifEmpty { defaultFallbackNotes }
             val orderedCategories = listOf(
                 ReleaseChangeCategory.NEW,
                 ReleaseChangeCategory.IMPROVED,
                 ReleaseChangeCategory.FIXED
             )
+            val safeCap = maxItemsPerCategory.coerceAtLeast(1)
             return orderedCategories.mapNotNull { category ->
                 val items = source
                     .filter { it.category == category }
                     .map { it.toChangelogBullet() }
                     .filter { it.isNotBlank() }
+                    .take(safeCap)
                 if (items.isEmpty()) null else CategorizedReleaseSection(category = category, items = items)
             }
         }
@@ -533,9 +550,12 @@ class WhatsNewRepository(context: Context) {
          * sections (`New`, `Improved`, `Fixed`), returning ONLY non-empty categories and falling
          * back cleanly to [defaultFallbackNotes] when zero valid change bullets are extracted.
          */
-        fun parseCategorizedReleaseChanges(rawBody: String): List<CategorizedReleaseSection> {
+        fun parseCategorizedReleaseChanges(
+            rawBody: String,
+            maxItemsPerCategory: Int = Int.MAX_VALUE
+        ): List<CategorizedReleaseSection> {
             val parsed = parseGitHubReleaseChanges(rawBody).ifEmpty { defaultFallbackNotes }
-            return groupNotesByCategory(parsed)
+            return groupNotesByCategory(parsed, maxItemsPerCategory = maxItemsPerCategory)
         }
 
         /**
@@ -646,12 +666,18 @@ class WhatsNewRepository(context: Context) {
         }
 
         private fun extractNormalizedHeader(trimmedLine: String): String? {
-            val rawHeader = when {
+            val candidateRaw = when {
                 trimmedLine.startsWith("#") -> trimmedLine.replace(HEADING_PREFIX_REGEX, "")
                 BOLD_ONLY_HEADER_REGEX.matches(trimmedLine) -> trimmedLine
+                !trimmedLine.startsWith("- ") &&
+                    !trimmedLine.startsWith("* ") &&
+                    !trimmedLine.startsWith("• ") &&
+                    !NUMBERED_STEP_REGEX.containsMatchIn(trimmedLine) &&
+                    trimmedLine.length <= 52 &&
+                    !trimmedLine.endsWith(".") -> trimmedLine
                 else -> return null
             }
-            val normalized = stripEmojis(rawHeader)
+            val normalized = stripEmojis(candidateRaw)
                 .replace("**", "")
                 .replace("__", "")
                 .replace("’", "'")
@@ -660,7 +686,15 @@ class WhatsNewRepository(context: Context) {
                 .trimEnd(':')
                 .lowercase()
                 .replace(WHITESPACE_REGEX, " ")
-            return normalized.takeIf { it.isNotEmpty() }
+            if (normalized.isEmpty()) return null
+
+            // For plain lines without # or **, require a known section keyword match so prose isn't treated as a header
+            if (!trimmedLine.startsWith("#") && !BOLD_ONLY_HEADER_REGEX.matches(trimmedLine)) {
+                val matchesKnownSection = NON_CHANGE_SECTION_KEYWORDS.any { containsWholeWordPhrase(normalized, it) } ||
+                    CHANGE_SECTION_KEYWORDS.any { containsWholeWordPhrase(normalized, it) }
+                if (!matchesKnownSection) return null
+            }
+            return normalized
         }
 
         private fun containsWholeWordPhrase(text: String, phrase: String): Boolean {
@@ -770,8 +804,31 @@ class WhatsNewRepository(context: Context) {
 
             val normalized = normalizeHighlightText(combined)
 
-            // Ensure meaningful human-readable change text remains
+            // Reject dividers, bare category/section labels (e.g. "Fixed", "Installation Notes"),
+            // and fragments with fewer than 3 letters.
             if (normalized.length < 4 || normalized.count { it.isLetter() } < 3) {
+                return null
+            }
+            if (HORIZONTAL_RULE_REGEX.matches(normalized) || normalized.startsWith("---")) {
+                return null
+            }
+            val lower = normalized.lowercase().trimEnd(':')
+            if (lower in setOf(
+                    "new",
+                    "improved",
+                    "fixed",
+                    "bug fixes",
+                    "features",
+                    "improvements",
+                    "changelog",
+                    "what's changed",
+                    "what's new",
+                    "installation notes",
+                    "installation",
+                    "requirements",
+                    "release notes"
+                )
+            ) {
                 return null
             }
             return normalized

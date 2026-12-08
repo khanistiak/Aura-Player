@@ -22,9 +22,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -75,24 +75,24 @@ fun ContinueWatchingStrip(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(top = 4.dp, bottom = 8.dp)
+            .padding(top = 2.dp, bottom = 6.dp)
             .testTag("continue_watching_section")
     ) {
         Text(
             text = "Continue Watching",
             color = palette.sectionHeaderBlue,
-            fontSize = 14.sp,
+            fontSize = 13.5.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier
-                .padding(horizontal = headerHorizontalPadding, vertical = 6.dp)
+                .padding(horizontal = headerHorizontalPadding, vertical = 4.dp)
                 .testTag("continue_watching_header")
         )
 
         LazyRow(
             contentPadding = rowContentPadding,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("continue_watching_carousel")
@@ -128,7 +128,7 @@ private fun ContinueWatchingCard(
     val palette = LocalExtendedPalette.current
     val isDark = palette.isDark
     val video = item.video
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = RoundedCornerShape(14.dp)
     val glassBorderColor = Color.White.copy(alpha = if (isDark) 0.28f else 0.65f)
     val cardInteractionSource = remember { MutableInteractionSource() }
     val dismissInteractionSource = remember { MutableInteractionSource() }
@@ -147,10 +147,10 @@ private fun ContinueWatchingCard(
 
     Box(
         modifier = Modifier
-            .width(188.dp)
-            .height(114.dp)
+            .width(164.dp)
+            .height(94.dp)
             .shadow(
-                elevation = if (isDark) 8.dp else 10.dp,
+                elevation = if (isDark) 6.dp else 8.dp,
                 shape = cardShape,
                 clip = false,
                 spotColor = Color.Black.copy(alpha = if (isDark) 0.45f else 0.18f),
@@ -193,7 +193,7 @@ private fun ContinueWatchingCard(
             val imageRequest = remember(context, thumbnailKey) {
                 ImageRequest.Builder(context)
                     .data(thumbnailKey)
-                    .size(376, 228)
+                    .size(328, 188)
                     .memoryCacheKey(thumbnailKey.stableDiskKey)
                     .diskCacheKey(thumbnailKey.stableDiskKey)
                     .crossfade(false)
@@ -216,7 +216,7 @@ private fun ContinueWatchingCard(
                     imageVector = Icons.Filled.Movie,
                     contentDescription = displayTitle,
                     tint = Color.White.copy(alpha = 0.45f),
-                    modifier = Modifier.size(28.dp)
+                    modifier = Modifier.size(24.dp)
                 )
             }
         }
@@ -240,14 +240,14 @@ private fun ContinueWatchingCard(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .align(Alignment.Center)
-                .offset(y = (-6).dp)
-                .size(34.dp)
+                .offset(y = (-4).dp)
+                .size(28.dp)
                 .clip(CircleShape)
                 .background(
                     Color.White.copy(alpha = if (isDark) 0.22f else 0.30f)
                 )
                 .border(
-                    width = 0.9.dp,
+                    width = 0.8.dp,
                     color = Color.White.copy(alpha = 0.45f),
                     shape = CircleShape
                 )
@@ -256,11 +256,11 @@ private fun ContinueWatchingCard(
                 imageVector = Icons.Filled.PlayArrow,
                 contentDescription = null,
                 tint = Color.White,
-                modifier = Modifier.size(19.dp)
+                modifier = Modifier.size(16.dp)
             )
         }
 
-        // Top-left dismiss button with full 48dp accessible hit area and compact visual pill
+        // Top-left dismiss button with full 48dp accessible hit area and compact 20.dp visual pill
         Box(
             contentAlignment = Alignment.TopStart,
             modifier = Modifier
@@ -273,13 +273,13 @@ private fun ContinueWatchingCard(
                     onClickLabel = "Remove from Continue Watching",
                     onClick = onDismiss
                 )
-                .padding(7.dp)
+                .padding(6.dp)
                 .testTag("continue_watching_dismiss_${video.id}")
         ) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(22.dp)
+                    .size(20.dp)
                     .clip(CircleShape)
                     .background(Color.Black.copy(alpha = 0.45f))
                     .border(
@@ -289,7 +289,7 @@ private fun ContinueWatchingCard(
                     )
             ) {
                 Icon(
-                    imageVector = Icons.Filled.Close,
+                    imageVector = Icons.Rounded.Close,
                     contentDescription = "Remove $displayTitle from Continue Watching",
                     tint = Color.White,
                     modifier = Modifier.size(12.dp)
@@ -302,7 +302,7 @@ private fun ContinueWatchingCard(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(7.dp)
+                .padding(6.dp)
                 .clip(CircleShape)
                 .background(Color.Black.copy(alpha = 0.45f))
                 .border(
@@ -310,38 +310,38 @@ private fun ContinueWatchingCard(
                     color = Color.White.copy(alpha = 0.25f),
                     shape = CircleShape
                 )
-                .padding(horizontal = 7.dp, vertical = 2.dp)
+                .padding(horizontal = 6.dp, vertical = 1.5.dp)
         ) {
             Text(
                 text = remainingText,
                 color = Color.White,
-                fontSize = 11.sp,
+                fontSize = 10.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 softWrap = false
             )
         }
 
-        // Bottom 1-line title + slim 3.dp rounded primary-tinted progress bar
+        // Bottom 1-line title + slim 2.5.dp rounded primary-tinted progress bar
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
         ) {
             Text(
                 text = displayTitle,
                 color = Color.White,
-                fontSize = 12.sp,
+                fontSize = 11.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(modifier = Modifier.height(5.dp))
+            Spacer(modifier = Modifier.height(4.dp))
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(3.dp)
+                    .height(2.5.dp)
                     .clip(CircleShape)
                     .background(Color.White.copy(alpha = 0.26f))
             ) {

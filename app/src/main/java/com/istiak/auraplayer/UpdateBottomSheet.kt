@@ -140,8 +140,12 @@ fun LiquidGlassUpdateDialog(
     val laterButtonText = if (isDark) Color(0xFFE2E8F0) else Color(0xFF334155)
     val mutedSlate = if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B)
     val primaryAccent = MaterialTheme.colorScheme.primary
-    val categorizedSections = remember(release.body, release.categorizedChanges) {
-        release.resolveCategorizedChanges()
+    val categorizedSections = remember(release.body) {
+        val parsed = WhatsNewRepository.parseGitHubReleaseChanges(release.body)
+        WhatsNewRepository.groupNotesByCategory(
+            notes = parsed.ifEmpty { defaultFallbackNotes },
+            maxItemsPerCategory = 2
+        )
     }
 
     Dialog(
@@ -341,31 +345,44 @@ fun LiquidGlassUpdateDialog(
                                 .verticalScroll(rememberScrollState())
                         ) {
                             categorizedSections.forEach { section ->
-                                val categoryAccent = when (section.category) {
-                                    ReleaseChangeCategory.NEW -> if (release.isCritical) Color(0xFFEF4444) else primaryAccent
-                                    ReleaseChangeCategory.IMPROVED -> if (isDark) Color(0xFF60A5FA) else Color(0xFF2563EB)
-                                    ReleaseChangeCategory.FIXED -> if (isDark) Color(0xFF34D399) else Color(0xFF059669)
-                                }
+                                val categoryAccent = releaseCategoryAccentColor(
+                                    category = section.category,
+                                    isCritical = release.isCritical
+                                )
                                 Column(
                                     verticalArrangement = Arrangement.spacedBy(7.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .testTag("update_category_${section.category.name.lowercase()}")
                                 ) {
-                                    Text(
-                                        text = section.category.label,
-                                        color = categoryAccent,
-                                        fontSize = categoryHeaderSp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.5.sp,
-                                        maxLines = 1
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(categoryAccent.copy(alpha = if (isDark) 0.16f else 0.10f))
+                                            .border(
+                                                width = 0.8.dp,
+                                                color = categoryAccent.copy(alpha = 0.28f),
+                                                shape = CircleShape
+                                            )
+                                            .padding(horizontal = 9.dp, vertical = 2.5.dp)
+                                    ) {
+                                        Text(
+                                            text = section.category.label,
+                                            color = categoryAccent,
+                                            fontSize = categoryHeaderSp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.4.sp,
+                                            maxLines = 1
+                                        )
+                                    }
                                     section.items.forEach { bullet ->
                                         DynamicChangelogBulletRow(
                                             bullet = bullet,
                                             dotColor = categoryAccent,
                                             baseFontSp = baseFontSp,
-                                            totalBulletCount = totalBulletCount
+                                            totalBulletCount = totalBulletCount,
+                                            overrideFontSize = 12.sp,
+                                            overrideLineHeight = 16.5.sp
                                         )
                                     }
                                 }
