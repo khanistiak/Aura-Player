@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.Button
@@ -125,6 +126,7 @@ fun TvHomeScreen(
     var activeTab by rememberSaveable { mutableStateOf(TvNavTab.HOME) }
     var activeFolderPath by rememberSaveable { mutableStateOf<String?>(null) }
     var showSearchBar by rememberSaveable { mutableStateOf(searchQuery.isNotEmpty()) }
+    var showSubtitlePanel by rememberSaveable { mutableStateOf(false) }
     var currentDateTimeText by remember { mutableStateOf(formatTvDateTime()) }
     val searchFocusRequester = remember { FocusRequester() }
     val initialFocusRequester = remember { FocusRequester() }
@@ -152,9 +154,12 @@ fun TvHomeScreen(
         }
     }
 
-    // Handle Back cleanly within TV tabs/search/folders before exiting the Activity
-    BackHandler(enabled = showSearchBar || activeFolderPath != null || activeTab != TvNavTab.HOME) {
+    // Handle Back cleanly within TV panel/tabs/search/folders before exiting the Activity
+    BackHandler(enabled = showSubtitlePanel || showSearchBar || activeFolderPath != null || activeTab != TvNavTab.HOME) {
         when {
+            showSubtitlePanel -> {
+                showSubtitlePanel = false
+            }
             showSearchBar -> {
                 showSearchBar = false
                 if (searchQuery.isNotEmpty()) onSearchQueryChange("")
@@ -231,6 +236,12 @@ fun TvHomeScreen(
             )
             .testTag("tv_home_screen")
     ) {
+        if (showSubtitlePanel) {
+            TvSubtitleCustomizationPanel(
+                onBack = { showSubtitlePanel = false },
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
         Column(modifier = Modifier.fillMaxSize()) {
             // Top Navigation Bar
             TvTopNavigationBar(
@@ -252,6 +263,7 @@ fun TvHomeScreen(
                         showSearchBar = !showSearchBar
                     }
                 },
+                onOpenSubtitles = { showSubtitlePanel = true },
                 onOpenSettings = onOpenSettings
             )
 
@@ -355,10 +367,16 @@ fun TvHomeScreen(
                 }
             }
         }
+        }
 
         // Bottom Remote Hint Bar
         TvRemoteHintBar(
             versionName = BuildConfig.VERSION_NAME,
+            hintPrefix = if (showSubtitlePanel) {
+                "[◄►▲▼] Navigate  •  [OK] Select / Adjust  •  [BACK] Return"
+            } else {
+                "[◄►▲▼] Navigate  •  [OK] Play/Open  •  [BACK] Exit"
+            },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 16.dp)
@@ -373,6 +391,7 @@ private fun TvTopNavigationBar(
     homeTabFocusRequester: FocusRequester?,
     onSelectTab: (TvNavTab) -> Unit,
     onToggleSearch: () -> Unit,
+    onOpenSubtitles: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     Row(
@@ -514,6 +533,36 @@ private fun TvTopNavigationBar(
                     tint = if (showSearchBar) TvAuraBlue else TvTextPrimary,
                     modifier = Modifier.size(21.dp)
                 )
+            }
+
+            IconButton(
+                onClick = onOpenSubtitles,
+                modifier = Modifier
+                    .size(48.dp)
+                    .tvFocusHighlight(
+                        shape = CircleShape,
+                        scaleOnFocus = 1.08f,
+                        borderWidth = 2.dp,
+                        borderColor = TvAuraBlue,
+                        glowElevation = 6.dp
+                    )
+                    .testTag("tv_subtitles_button")
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.80f))
+                        .border(1.dp, TvGlassBorder, CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Subtitles,
+                        contentDescription = "TV Subtitles and Contrast",
+                        tint = TvTextPrimary,
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
             }
 
             IconButton(
@@ -1170,7 +1219,8 @@ private fun TvFolderCard(
 @Composable
 private fun TvRemoteHintBar(
     versionName: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hintPrefix: String = "[◄►▲▼] Navigate  •  [OK] Play/Open  •  [BACK] Exit"
 ) {
     Box(
         contentAlignment = Alignment.Center,
@@ -1188,7 +1238,7 @@ private fun TvRemoteHintBar(
             .testTag("tv_remote_hint_bar")
     ) {
         Text(
-            text = "[◄►▲▼] Navigate  •  [OK] Play/Open  •  [BACK] Exit  •  Aura Player v$versionName",
+            text = "$hintPrefix  •  Aura Player v$versionName",
             color = TvTextSecondary,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.Medium,
