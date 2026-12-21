@@ -42,13 +42,7 @@ import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 fun rememberVideoImageLoader(): ImageLoader {
     val context = LocalContext.current
     return remember(context.applicationContext) {
-        ImageLoader.Builder(context.applicationContext)
-            .components {
-                add(VideoThumbnailFetcher.Factory(context.applicationContext))
-                add(VideoFrameDecoder.Factory())
-            }
-            .crossfade(false)
-            .build()
+        ThumbnailCacheManager.getSharedImageLoader(context.applicationContext)
     }
 }
 
@@ -74,6 +68,7 @@ fun HomeScreen(
     searchQuery: String,
     hasMediaPermission: Boolean,
     isLoading: Boolean,
+    hasLoadedOnce: Boolean = true,
     isRefreshing: Boolean = false,
     onRefreshLibrary: () -> Unit = {},
     onVideosUpdatedFromPullRefresh: (List<VideoItem>) -> Unit = {},
@@ -222,7 +217,7 @@ fun HomeScreen(
                     modifier = Modifier.align(Alignment.TopCenter)
                 )
             }
-            isLoading && videos.isEmpty() -> {
+            (isLoading || !hasLoadedOnce) && videos.isEmpty() && folders.isEmpty() -> {
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
@@ -262,7 +257,7 @@ fun HomeScreen(
                     modifier = Modifier.align(Alignment.TopCenter)
                 )
             }
-            videos.isEmpty() -> {
+            !isLoading && hasLoadedOnce && videos.isEmpty() && folders.isEmpty() -> {
                 EmptyLibrarySection(
                     onGenerateSampleVideos = onGenerateSampleVideos,
                     modifier = Modifier

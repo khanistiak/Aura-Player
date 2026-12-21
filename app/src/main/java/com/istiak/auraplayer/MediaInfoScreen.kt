@@ -775,20 +775,36 @@ private fun ThumbnailTabContent(
                             video.vaultFilePath,
                             video.durationMs,
                             video.dateModifiedSec,
-                            video.isVaultItem
+                            video.isVaultItem,
+                            video.width,
+                            video.height,
+                            video.rotationDegrees,
+                            video.sizeBytes
                         ) {
                             VideoThumbnailKey(
                                 uri = video.uri,
                                 filePath = video.filePath ?: video.vaultFilePath,
                                 durationMs = video.durationMs,
                                 dateModifiedSec = video.dateModifiedSec,
-                                isVaultItem = video.isVaultItem
+                                isVaultItem = video.isVaultItem,
+                                width = video.width,
+                                height = video.height,
+                                orientationDegrees = video.rotationDegrees,
+                                videoId = video.id,
+                                fileSizeBytes = video.sizeBytes
                             )
                         }
-                        AsyncImage(
-                            model = ImageRequest.Builder(context)
+                        val imageRequest = remember(context, thumbnailKey) {
+                            ImageRequest.Builder(context)
                                 .data(thumbnailKey)
-                                .build(),
+                                .size(400, 225)
+                                .memoryCacheKey(thumbnailKey.stableDiskKey)
+                                .diskCacheKey(thumbnailKey.stableDiskKey)
+                                .crossfade(200)
+                                .build()
+                        }
+                        AsyncImage(
+                            model = imageRequest,
                             imageLoader = imageLoader,
                             contentDescription = "Video thumbnail",
                             contentScale = ContentScale.Crop,

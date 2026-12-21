@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 import java.util.Locale
 
@@ -188,6 +189,7 @@ fun SeriesGroupCard(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 5.dp)
+            .tvFocusHighlight(shape = cardShape, scaleOnFocus = 1.03f)
             .shadow(
                 elevation = if (isDark) 4.dp else 6.dp,
                 shape = cardShape,
@@ -363,6 +365,7 @@ fun SeriesGroupGridCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .tvFocusHighlight(shape = cardShape, scaleOnFocus = 1.04f)
             .shadow(
                 elevation = if (isDark) 4.dp else 6.dp,
                 shape = cardShape,
@@ -703,6 +706,7 @@ private fun SeriesEpisodeRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
+            .tvFocusHighlight(shape = RoundedCornerShape(12.dp), scaleOnFocus = 1.02f)
             .clickable(onClick = onPlay)
             .padding(horizontal = 18.dp, vertical = 8.dp)
             .testTag("series_episode_row_${video.id}")
@@ -862,7 +866,8 @@ private fun SeriesPosterImage(
             video.isVaultItem,
             video.width,
             video.height,
-            video.rotationDegrees
+            video.rotationDegrees,
+            video.sizeBytes
         ) {
             VideoThumbnailKey(
                 uri = video.uri,
@@ -872,16 +877,18 @@ private fun SeriesPosterImage(
                 isVaultItem = video.isVaultItem,
                 width = video.width,
                 height = video.height,
-                orientationDegrees = video.rotationDegrees
+                orientationDegrees = video.rotationDegrees,
+                videoId = video.id,
+                fileSizeBytes = video.sizeBytes
             )
         }
         val imageRequest = remember(context, thumbnailKey) {
             ImageRequest.Builder(context)
                 .data(thumbnailKey)
-                .size(256, 148)
+                .size(400, 225)
                 .memoryCacheKey(thumbnailKey.stableDiskKey)
                 .diskCacheKey(thumbnailKey.stableDiskKey)
-                .crossfade(false)
+                .crossfade(200)
                 .build()
         }
         AsyncImage(

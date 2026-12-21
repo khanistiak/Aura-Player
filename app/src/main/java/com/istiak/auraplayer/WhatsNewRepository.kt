@@ -11,7 +11,8 @@ import java.net.URL
 enum class ReleaseChangeCategory(val label: String) {
     NEW("New"),
     IMPROVED("Improved"),
-    FIXED("Fixed")
+    FIXED("Fixed"),
+    GENERAL("")
 }
 
 data class CategorizedReleaseSection(
@@ -259,6 +260,17 @@ class WhatsNewRepository(context: Context) {
 
         val pastReleases = listOf(
             VersionReleaseEntry(
+                version = "3.0.5",
+                headline = "Fast 4K Seeking & Media Playback",
+                releaseDate = "December 2026",
+                highlights = listOf(
+                    "Fast 4K Seeking & Scrubbing: Smooth, instant seeking on large 4K and HEVC files without freezing or lag.",
+                    "Folder Scan Optimization: Instant folder loading, fixing \"No videos found\" blank screen on startup.",
+                    "Optimized player seek controls and background buffer for high-bitrate media."
+                ),
+                isCurrent = false
+            ),
+            VersionReleaseEntry(
                 version = "3.0.1",
                 headline = "Background Aura Share & Changelog Polish",
                 releaseDate = "December 2026",
@@ -376,10 +388,10 @@ class WhatsNewRepository(context: Context) {
     }
 
     companion object {
-        const val FALLBACK_VERSION_NAME = "3.0.5"
+        const val FALLBACK_VERSION_NAME = "3.0.6"
         private const val PREFS_NAME = "aura_whats_new_prefs"
         const val KEY_LAST_SEEN_CHANGELOG_VERSION = "last_seen_changelog_version"
-        private const val KEY_CACHED_NOTES_PREFIX = "cached_release_notes_v3_"
+        private const val KEY_CACHED_NOTES_PREFIX = "cached_release_notes_v4_"
         private const val NETWORK_TIMEOUT_MS = 5_000
 
         const val MAX_POPUP_HIGHLIGHTS = 5
@@ -388,458 +400,47 @@ class WhatsNewRepository(context: Context) {
         const val MAX_CHANGELOG_WORDS = 22
         const val MAX_CHANGELOG_CHARS = 132
 
-        private val CHANGE_SECTION_KEYWORDS = listOf(
-            "what's changed",
-            "whats changed",
-            "what's new",
-            "whats new",
-            "changelog",
-            "changes",
-            "new features",
-            "features",
-            "added",
-            "new",
-            "improvements",
-            "improved",
-            "enhancements",
-            "performance",
-            "bug fixes",
-            "fixes",
-            "fixed",
-            "highlights"
-        )
-
-        private val NEW_SECTION_KEYWORDS = listOf(
-            "new features",
-            "features",
-            "added",
-            "new"
-        )
-
-        private val IMPROVED_SECTION_KEYWORDS = listOf(
-            "improvements",
-            "improved",
-            "enhancements",
-            "enhanced",
-            "performance",
-            "refinements",
-            "ui",
-            "ux",
-            "polish",
-            "updated",
-            "changed"
-        )
-
-        private val FIXED_SECTION_KEYWORDS = listOf(
-            "bug fixes",
-            "bugfixes",
-            "fixes",
-            "fixed",
-            "resolved",
-            "stability"
-        )
-
-        private val NON_CHANGE_SECTION_KEYWORDS = listOf(
-            "installation",
-            "install",
-            "download",
-            "checksums",
-            "checksum",
-            "sha256",
-            "sha-256",
-            "requirements",
-            "notes",
-            "credits",
-            "contributors",
-            "acknowledgements",
-            "verification",
-            "hashes",
-            "how to",
-            "upgrade instructions",
-            "instructions",
-            "assets",
-            "apk"
-        )
-
-        private val DISCARD_KEYWORDS = listOf(
-            "full changelog",
-            "compare/",
-            "sha256",
-            "sha-256",
-            "md5",
-            ".apk",
-            "download",
-            "install",
-            "virus",
-            "signature",
-            "checksum",
-            "made their first contribution",
-            "welcome to",
-            "unknown sources",
-            "uninstall"
-        )
-
-        private val HEADING_PREFIX_REGEX = Regex("^#+\\s*")
-        private val BOLD_ONLY_HEADER_REGEX = Regex("^\\*\\*[^*]{2,64}\\*\\*:?$")
-        private val NUMBERED_STEP_REGEX = Regex("^\\d+[.)]\\s+")
-        private val HORIZONTAL_RULE_REGEX = Regex("^[-*_═─\\s]{3,}$")
-        private val HTML_TAG_REGEX = Regex("</?[a-zA-Z][^>]*>|<!--.*?-->")
-        private val MARKDOWN_TABLE_ROW_REGEX = Regex("^\\|.*\\|$|^\\s*:?-{2,}:?\\s*(\\|\\s*:?-{2,}:?\\s*)+$")
-        private val URL_REGEX = Regex("(?i)(https?://|www\\.)\\S+")
-        private val FILE_SIZE_METADATA_REGEX = Regex("(?i)\\b(file\\s*size|apk\\s*size|package\\s*size|size\\s*:)\\b")
-        private val HEX_HASH_REGEX = Regex("\\b[0-9a-fA-F]{32,64}\\b")
-
-        // GitHub auto-generated PR/commit/author trailing references
-        private val TRAILING_BY_AUTHOR_IN_PR_REGEX = Regex(
-            "(?i)\\s+by\\s+@[A-Za-z0-9_-]+(?:\\s+in\\s+https?://\\S+)?\\s*$"
-        )
-        private val TRAILING_IN_GITHUB_URL_REGEX = Regex(
-            "(?i)\\s+in\\s+https?://github\\.com/\\S+\\s*$"
-        )
-        private val TRAILING_PR_NUMBER_REGEX = Regex(
-            "\\s*\\(\\s*#\\d+(?:\\s*,\\s*#\\d+)*\\s*\\)\\s*$"
-        )
-        private val TRAILING_COMMIT_REF_REGEX = Regex(
-            "\\s*\\(\\s*\\[?[0-9a-fA-F]{7,12}]?(?:\\([^)]*\\))?\\s*\\)\\s*$"
-        )
-
-        private val MARKDOWN_LINK_REGEX = Regex("\\[([^\\]]+)]\\(([^)]+)\\)")
-        private val BOLD_LEAD_REGEX = Regex("^\\*\\*(.+?)\\*\\*\\s*(?:[:\\-–—]\\s*)?(.*)$")
-        private val CRITICAL_TAG_REGEX = Regex("\\[critical]", RegexOption.IGNORE_CASE)
-        private val WHITESPACE_REGEX = Regex("\\s+")
-
-        private val FIXED_INFERENCE_REGEX = Regex(
-            "(?i)(^|\\b)(fix(ed|es|ing)?|resolv(e|ed)|bug(s)?|crash(es|ing)?|blurry|stale|falsely|prevent(s|ed)?|repair(ed)?|patch(ed)?|correct(ed)?|no longer)(\\b|$)"
-        )
-        private val NEW_INFERENCE_REGEX = Regex(
-            "(?i)(^|\\b)(add(ed|s)?|new|introduc(e|ed|ing)|support for|built-in|two-way|hybrid|launch(ed)?|enable(d)?)(\\b|$)"
-        )
-
         /**
-         * Compatibility alias delegating to [parseGitHubReleaseChanges].
+         * Compatibility alias delegating to [MarkdownChangelogParser.parse].
          */
-        fun parseMarkdownBody(rawBody: String): List<ReleaseNote> = parseGitHubReleaseChanges(rawBody)
+        fun parseMarkdownBody(rawBody: String): List<ReleaseNote> = MarkdownChangelogParser.parse(rawBody)
 
         /**
          * Groups a list of [ReleaseNote] entries into clean, non-empty categorized sections
-         * ordered as `New`, `Improved`, and `Fixed`, optionally capping items per category.
+         * ordered as `New`, `Improved`, `Fixed`, and (if uncategorized bullets exist) `General`.
          */
         fun groupNotesByCategory(
             notes: List<ReleaseNote>,
             maxItemsPerCategory: Int = Int.MAX_VALUE
-        ): List<CategorizedReleaseSection> {
-            val source = notes.ifEmpty { defaultFallbackNotes }
-            val orderedCategories = listOf(
-                ReleaseChangeCategory.NEW,
-                ReleaseChangeCategory.IMPROVED,
-                ReleaseChangeCategory.FIXED
-            )
-            val safeCap = maxItemsPerCategory.coerceAtLeast(1)
-            return orderedCategories.mapNotNull { category ->
-                val items = source
-                    .filter { it.category == category }
-                    .map { it.toChangelogBullet() }
-                    .filter { it.isNotBlank() }
-                    .take(safeCap)
-                if (items.isEmpty()) null else CategorizedReleaseSection(category = category, items = items)
-            }
-        }
+        ): List<CategorizedReleaseSection> = MarkdownChangelogParser.groupByCategory(
+            notes = notes,
+            maxItemsPerCategory = maxItemsPerCategory
+        )
 
         /**
          * Parses a GitHub Release Markdown `body` string into clean, emoji-free categorized
-         * sections (`New`, `Improved`, `Fixed`), returning ONLY non-empty categories and falling
-         * back cleanly to [defaultFallbackNotes] when zero valid change bullets are extracted.
+         * sections (`New`, `Improved`, `Fixed`, or general bullets), falling back cleanly to
+         * [defaultFallbackNotes] when zero valid change bullets are extracted.
          */
         fun parseCategorizedReleaseChanges(
             rawBody: String,
             maxItemsPerCategory: Int = Int.MAX_VALUE
-        ): List<CategorizedReleaseSection> {
-            val parsed = parseGitHubReleaseChanges(rawBody).ifEmpty { defaultFallbackNotes }
-            return groupNotesByCategory(parsed, maxItemsPerCategory = maxItemsPerCategory)
-        }
+        ): List<CategorizedReleaseSection> = MarkdownChangelogParser.parseCategorized(
+            rawMarkdown = rawBody,
+            maxItemsPerCategory = maxItemsPerCategory
+        )
 
         /**
-         * Intelligently parses a GitHub Release Markdown `body` string into ONLY actual feature and
-         * bug-fix change items:
-         * - Focuses on changelog sections when present and stops on non-change sections
-         *   (`installation`, `download`, `checksums`, `sha256`, `requirements`, `notes`, `credits`,
-         *   `contributors`).
-         * - Extracts ONLY bullet lines starting with `- `, `* `, or `• ` (skipping intro paragraphs,
-         *   horizontal rules `---`, headers `## ...`, numbered install steps, HTML, and tables).
-         * - Strips emojis, backticks, markdown formatting, and trailing GitHub PR/commit/author
-         *   references, and classifies each item into `New`, `Improved`, or `Fixed`.
+         * Delegates to [MarkdownChangelogParser.parse] to extract clean change bullets only.
          */
-        fun parseGitHubReleaseChanges(rawBody: String): List<ReleaseNote> {
-            if (rawBody.isBlank()) return emptyList()
-
-            val lines = rawBody.lines()
-            val hasExplicitChangeSection = lines.any { line ->
-                extractNormalizedHeader(line)?.let { isChangeSectionHeader(it) } == true
-            }
-
-            var inAllowedSection = !hasExplicitChangeSection
-            var currentSectionCategory: ReleaseChangeCategory? = null
-            var insideCodeFence = false
-            val results = mutableListOf<ReleaseNote>()
-            val seenKeys = mutableSetOf<String>()
-
-            for (rawLine in lines) {
-                val trimmed = rawLine.trim()
-
-                if (trimmed.startsWith("```")) {
-                    insideCodeFence = !insideCodeFence
-                    continue
-                }
-                if (insideCodeFence || trimmed.isEmpty()) continue
-                if (HORIZONTAL_RULE_REGEX.matches(trimmed)) continue
-                if (trimmed.startsWith(">")) continue
-                if (NUMBERED_STEP_REGEX.containsMatchIn(trimmed)) continue
-                if (MARKDOWN_TABLE_ROW_REGEX.matches(trimmed)) continue
-                if (trimmed.startsWith("<") && HTML_TAG_REGEX.containsMatchIn(trimmed)) continue
-
-                // Check for section header transitions
-                val normalizedHeader = extractNormalizedHeader(trimmed)
-                if (normalizedHeader != null) {
-                    when {
-                        isNonChangeSectionHeader(normalizedHeader) -> {
-                            inAllowedSection = false
-                            currentSectionCategory = null
-                        }
-                        isChangeSectionHeader(normalizedHeader) -> {
-                            inAllowedSection = true
-                            currentSectionCategory = resolveSectionCategory(normalizedHeader)
-                        }
-                        // Unrecognized subheading: preserve current section state
-                    }
-                    continue
-                }
-
-                if (!inAllowedSection) continue
-
-                // Extract ONLY bullet lines starting with "- ", "* ", or "• "
-                val bulletContent = extractBulletContent(trimmed) ?: continue
-
-                // Reject HTML or table fragments embedded in a bullet
-                if (HTML_TAG_REGEX.containsMatchIn(bulletContent)) continue
-
-                // Strictly discard download/install/checksum/boilerplate bullets before stripping
-                if (containsAlwaysDiscardNoise(bulletContent)) continue
-
-                // Strip trailing GitHub PR/commit/author references first so auto-generated GitHub
-                // release bullets like "* Fix seek bar by @user in https://github.com/.../pull/12"
-                // are preserved cleanly while real URL bullets are still discarded below.
-                var cleaned = stripTrailingGitHubReferences(bulletContent)
-
-                // Convert markdown links [text](url) -> text only if the link target is not a
-                // compare/download/apk URL; otherwise discard the bullet.
-                if (hasBlockedMarkdownLink(cleaned)) continue
-                cleaned = cleaned.replace(MARKDOWN_LINK_REGEX, "$1")
-
-                // Strictly discard if any URL or compare/ link still remains
-                if (URL_REGEX.containsMatchIn(cleaned)) continue
-                if (containsAlwaysDiscardNoise(cleaned)) continue
-
-                val formatted = formatValidChangeLine(cleaned) ?: continue
-                val dedupeKey = formatted.lowercase()
-                if (seenKeys.add(dedupeKey)) {
-                    val category = currentSectionCategory ?: inferCategoryFromBullet(formatted)
-                    results.add(
-                        ReleaseNote(
-                            title = formatted,
-                            description = "",
-                            category = category
-                        )
-                    )
-                }
-            }
-
-            return results
-        }
-
-        private fun extractBulletContent(trimmedLine: String): String? {
-            return when {
-                trimmedLine.startsWith("- ") -> trimmedLine.removePrefix("- ").trim()
-                trimmedLine.startsWith("* ") -> trimmedLine.removePrefix("* ").trim()
-                trimmedLine.startsWith("• ") -> trimmedLine.removePrefix("• ").trim()
-                else -> null
-            }?.takeIf { it.isNotEmpty() }
-        }
-
-        private fun extractNormalizedHeader(trimmedLine: String): String? {
-            val candidateRaw = when {
-                trimmedLine.startsWith("#") -> trimmedLine.replace(HEADING_PREFIX_REGEX, "")
-                BOLD_ONLY_HEADER_REGEX.matches(trimmedLine) -> trimmedLine
-                !trimmedLine.startsWith("- ") &&
-                    !trimmedLine.startsWith("* ") &&
-                    !trimmedLine.startsWith("• ") &&
-                    !NUMBERED_STEP_REGEX.containsMatchIn(trimmedLine) &&
-                    trimmedLine.length <= 52 &&
-                    !trimmedLine.endsWith(".") -> trimmedLine
-                else -> return null
-            }
-            val normalized = stripEmojis(candidateRaw)
-                .replace("**", "")
-                .replace("__", "")
-                .replace("’", "'")
-                .replace("`", "")
-                .trim()
-                .trimEnd(':')
-                .lowercase()
-                .replace(WHITESPACE_REGEX, " ")
-            if (normalized.isEmpty()) return null
-
-            // For plain lines without # or **, require a known section keyword match so prose isn't treated as a header
-            if (!trimmedLine.startsWith("#") && !BOLD_ONLY_HEADER_REGEX.matches(trimmedLine)) {
-                val matchesKnownSection = NON_CHANGE_SECTION_KEYWORDS.any { containsWholeWordPhrase(normalized, it) } ||
-                    CHANGE_SECTION_KEYWORDS.any { containsWholeWordPhrase(normalized, it) }
-                if (!matchesKnownSection) return null
-            }
-            return normalized
-        }
-
-        private fun containsWholeWordPhrase(text: String, phrase: String): Boolean {
-            if (text == phrase) return true
-            val idx = text.indexOf(phrase)
-            if (idx < 0) return false
-            val startOk = idx == 0 || !text[idx - 1].isLetterOrDigit()
-            val endIdx = idx + phrase.length
-            val endOk = endIdx == text.length || !text[endIdx].isLetterOrDigit()
-            return startOk && endOk
-        }
-
-        private fun isChangeSectionHeader(normalizedHeader: String): Boolean {
-            if (normalizedHeader.contains("full changelog")) return false
-            if (normalizedHeader.startsWith("welcome")) return false
-            if (isNonChangeSectionHeader(normalizedHeader)) return false
-            return CHANGE_SECTION_KEYWORDS.any { keyword ->
-                containsWholeWordPhrase(normalizedHeader, keyword)
-            }
-        }
-
-        private fun resolveSectionCategory(normalizedHeader: String): ReleaseChangeCategory? {
-            if (normalizedHeader.contains("what's changed") ||
-                normalizedHeader.contains("whats changed") ||
-                normalizedHeader.contains("what's new") ||
-                normalizedHeader.contains("whats new") ||
-                normalizedHeader == "changelog" ||
-                normalizedHeader == "changes" ||
-                normalizedHeader == "highlights"
-            ) {
-                return null
-            }
-            return when {
-                FIXED_SECTION_KEYWORDS.any { containsWholeWordPhrase(normalizedHeader, it) } -> ReleaseChangeCategory.FIXED
-                NEW_SECTION_KEYWORDS.any { containsWholeWordPhrase(normalizedHeader, it) } -> ReleaseChangeCategory.NEW
-                IMPROVED_SECTION_KEYWORDS.any { containsWholeWordPhrase(normalizedHeader, it) } -> ReleaseChangeCategory.IMPROVED
-                else -> null
-            }
-        }
-
-        private fun inferCategoryFromBullet(bulletText: String): ReleaseChangeCategory {
-            return when {
-                FIXED_INFERENCE_REGEX.containsMatchIn(bulletText) -> ReleaseChangeCategory.FIXED
-                NEW_INFERENCE_REGEX.containsMatchIn(bulletText) -> ReleaseChangeCategory.NEW
-                else -> ReleaseChangeCategory.IMPROVED
-            }
-        }
-
-        private fun isNonChangeSectionHeader(normalizedHeader: String): Boolean {
-            if (normalizedHeader.contains("release notes")) return false
-            if (normalizedHeader.startsWith("welcome")) return true
-            return NON_CHANGE_SECTION_KEYWORDS.any { keyword ->
-                containsWholeWordPhrase(normalizedHeader, keyword)
-            }
-        }
-
-        private fun containsAlwaysDiscardNoise(text: String): Boolean {
-            val lower = text.lowercase()
-            if (DISCARD_KEYWORDS.any { lower.contains(it) }) return true
-            if (FILE_SIZE_METADATA_REGEX.containsMatchIn(text)) return true
-            if (HEX_HASH_REGEX.containsMatchIn(text)) return true
-            return false
-        }
-
-        private fun hasBlockedMarkdownLink(text: String): Boolean {
-            return MARKDOWN_LINK_REGEX.findAll(text).any { match ->
-                val url = match.groupValues[2].lowercase()
-                url.contains("compare/") ||
-                    url.contains(".apk") ||
-                    url.contains("/releases/download/") ||
-                    url.contains("virustotal")
-            }
-        }
-
-        private fun stripTrailingGitHubReferences(text: String): String {
-            var current = text.trim()
-            var previous: String
-            do {
-                previous = current
-                current = current
-                    .replace(TRAILING_BY_AUTHOR_IN_PR_REGEX, "")
-                    .replace(TRAILING_IN_GITHUB_URL_REGEX, "")
-                    .replace(TRAILING_PR_NUMBER_REGEX, "")
-                    .replace(TRAILING_COMMIT_REF_REGEX, "")
-                    .trim()
-            } while (current != previous)
-            return current
-        }
-
-        private fun formatValidChangeLine(line: String): String? {
-            val withoutCritical = stripEmojis(line).replace(CRITICAL_TAG_REGEX, "").trim()
-
-            val boldMatch = BOLD_LEAD_REGEX.matchEntire(withoutCritical)
-            val combined = if (boldMatch != null) {
-                val lead = sanitizeMarkdownTokens(boldMatch.groupValues[1])
-                    .trimEnd(':', '-', '–', '—', ' ')
-                val rest = sanitizeMarkdownTokens(boldMatch.groupValues[2])
-                    .trimStart(':', '-', '–', '—', ' ')
-                when {
-                    lead.isNotEmpty() && rest.isNotEmpty() -> "$lead: $rest"
-                    lead.isNotEmpty() -> lead
-                    else -> rest
-                }
-            } else {
-                sanitizeMarkdownTokens(withoutCritical)
-            }
-
-            val normalized = normalizeHighlightText(combined)
-
-            // Reject dividers, bare category/section labels (e.g. "Fixed", "Installation Notes"),
-            // and fragments with fewer than 3 letters.
-            if (normalized.length < 4 || normalized.count { it.isLetter() } < 3) {
-                return null
-            }
-            if (HORIZONTAL_RULE_REGEX.matches(normalized) || normalized.startsWith("---")) {
-                return null
-            }
-            val lower = normalized.lowercase().trimEnd(':')
-            if (lower in setOf(
-                    "new",
-                    "improved",
-                    "fixed",
-                    "bug fixes",
-                    "features",
-                    "improvements",
-                    "changelog",
-                    "what's changed",
-                    "what's new",
-                    "installation notes",
-                    "installation",
-                    "requirements",
-                    "release notes"
-                )
-            ) {
-                return null
-            }
-            return normalized
-        }
+        fun parseGitHubReleaseChanges(rawBody: String): List<ReleaseNote> =
+            MarkdownChangelogParser.parse(rawBody)
 
         /**
          * Strips emojis and collapses extra whitespace without any word or character slicing.
          */
-        internal fun normalizeHighlightText(raw: String): String {
-            return stripEmojis(raw).replace(WHITESPACE_REGEX, " ").trim()
-        }
+        internal fun normalizeHighlightText(raw: String): String =
+            MarkdownChangelogParser.normalizeHighlightText(raw)
 
         /**
          * Kept for binary/source compatibility; normalizes text cleanly with zero string slicing.
@@ -851,45 +452,7 @@ class WhatsNewRepository(context: Context) {
             maxChars: Int = MAX_POPUP_CHARS
         ): String = normalizeHighlightText(raw)
 
-        private fun sanitizeMarkdownTokens(text: String): String {
-            return stripEmojis(text)
-                .replace("**", "")
-                .replace("__", "")
-                .replace("`", "")
-                .replace("*", "")
-                .replace(HEADING_PREFIX_REGEX, "")
-                .replace(WHITESPACE_REGEX, " ")
-                .trim()
-                .trimStart('-', '*', '•', '#', ':', ' ')
-                .trim()
-        }
-
-        internal fun stripEmojis(text: String): String {
-            if (text.isEmpty()) return text
-            val sb = StringBuilder(text.length)
-            var i = 0
-            while (i < text.length) {
-                val cp = text.codePointAt(i)
-                val charCount = Character.charCount(cp)
-                if (!isEmojiCodePoint(cp)) {
-                    sb.appendCodePoint(cp)
-                }
-                i += charCount
-            }
-            return sb.toString()
-        }
-
-        private fun isEmojiCodePoint(cp: Int): Boolean {
-            return cp == 0x200D ||
-                cp == 0xFE0E ||
-                cp == 0xFE0F ||
-                cp == 0x20E3 ||
-                cp in 0x1F000..0x1FAFF ||
-                cp in 0x2600..0x27BF ||
-                cp in 0x2300..0x23FF ||
-                cp in 0x2B00..0x2BFF ||
-                cp in 0x1F1E6..0x1F1FF
-        }
+        internal fun stripEmojis(text: String): String = MarkdownChangelogParser.stripEmojis(text)
 
         internal fun serializeNotesJson(notes: List<ReleaseNote>): String {
             val array = JSONArray()
@@ -915,7 +478,7 @@ class WhatsNewRepository(context: Context) {
                         val categoryName = obj.optString("category", "")
                         val category = ReleaseChangeCategory.entries
                             .firstOrNull { it.name.equals(categoryName, ignoreCase = true) }
-                            ?: inferCategoryFromBullet(title)
+                            ?: ReleaseChangeCategory.GENERAL
                         if (title.isNotEmpty()) {
                             add(ReleaseNote(title = title, description = description, category = category))
                         }

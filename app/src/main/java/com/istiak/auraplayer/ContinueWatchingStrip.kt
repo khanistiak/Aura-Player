@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.sp
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 
 /**
@@ -149,6 +150,7 @@ private fun ContinueWatchingCard(
         modifier = Modifier
             .width(164.dp)
             .height(94.dp)
+            .tvFocusHighlight(shape = cardShape, scaleOnFocus = 1.04f)
             .shadow(
                 elevation = if (isDark) 6.dp else 8.dp,
                 shape = cardShape,
@@ -169,6 +171,7 @@ private fun ContinueWatchingCard(
     ) {
         if (showThumbnails) {
             val thumbnailKey = remember(
+                video.id,
                 video.uri,
                 video.filePath,
                 video.vaultFilePath,
@@ -177,7 +180,8 @@ private fun ContinueWatchingCard(
                 video.isVaultItem,
                 video.width,
                 video.height,
-                video.rotationDegrees
+                video.rotationDegrees,
+                video.sizeBytes
             ) {
                 VideoThumbnailKey(
                     uri = video.uri,
@@ -187,16 +191,18 @@ private fun ContinueWatchingCard(
                     isVaultItem = video.isVaultItem,
                     width = video.width,
                     height = video.height,
-                    orientationDegrees = video.rotationDegrees
+                    orientationDegrees = video.rotationDegrees,
+                    videoId = video.id,
+                    fileSizeBytes = video.sizeBytes
                 )
             }
             val imageRequest = remember(context, thumbnailKey) {
                 ImageRequest.Builder(context)
                     .data(thumbnailKey)
-                    .size(328, 188)
+                    .size(400, 225)
                     .memoryCacheKey(thumbnailKey.stableDiskKey)
                     .diskCacheKey(thumbnailKey.stableDiskKey)
-                    .crossfade(false)
+                    .crossfade(200)
                     .build()
             }
             AsyncImage(
@@ -266,6 +272,7 @@ private fun ContinueWatchingCard(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .size(48.dp)
+                .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                 .clickable(
                     interactionSource = dismissInteractionSource,
                     indication = null,

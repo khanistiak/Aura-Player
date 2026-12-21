@@ -202,9 +202,13 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -214,8 +218,11 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import com.istiak.auraplayer.ui.components.requestKeyboardModeSafely
+import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
@@ -253,9 +260,11 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.extractor.metadata.id3.ChapterFrame
 import androidx.media3.extractor.metadata.id3.TextInformationFrame
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -524,9 +533,19 @@ fun VideoPlayerScreen(
                 }
             }
         ).apply {
+            setMediaCodecSelector(MediaCodecSelector.DEFAULT)
             setEnableDecoderFallback(true)
             setExtensionRendererMode(extensionMode)
         }
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                15_000, // minBufferMs
+                45_000, // maxBufferMs
+                1_500,  // bufferForPlaybackMs
+                2_500   // bufferForPlaybackAfterRebufferMs
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -534,6 +553,7 @@ fun VideoPlayerScreen(
 
         val seekIncrementMs = (settings.doubleTapSeekSeconds * 1000L).coerceAtLeast(5000L)
         ExoPlayer.Builder(context, renderersFactory)
+            .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setSeekParameters(SeekParameters.CLOSEST_SYNC)
@@ -559,6 +579,9 @@ fun VideoPlayerScreen(
     var isSeekbarScrubbing by remember { mutableStateOf(false) }
     val isScrubbing = isHorizontalSwipeScrubbing || isSeekbarScrubbing
     var scrubPositionMs by remember { mutableLongStateOf(0L) }
+    var lastLiveScrubSeekMs by remember { mutableLongStateOf(0L) }
+    var isExoBuffering by remember { mutableStateOf(false) }
+    var showBufferingSpinner by remember { mutableStateOf(false) }
     var durationMs by remember { mutableLongStateOf(currentVideo.durationMs.coerceAtLeast(1000L)) }
     val seekThumbnailProvider = remember(context) {
         SeekThumbnailProvider(context.applicationContext)
@@ -1005,7 +1028,7 @@ fun VideoPlayerScreen(
     val latestCombinedRawChapters by rememberUpdatedState(combinedRawChapters)
     val latestOnSaveBrightnessPreference by rememberUpdatedState(onSaveBrightnessPreference)
 
-    fun performSeek(targetMs: Long, useExactSeek: Boolean = true) {
+    fun performSeek(targetMs: Long, useExactSeek: Boolean = false) {
         val maxDuration = exoPlayer.duration.takeIf { it > 0L } ?: durationMs.coerceAtLeast(1000L)
         val clamped = targetMs.coerceIn(0L, maxDuration)
         pendingSeekPositionMs = clamped
@@ -1016,6 +1039,17 @@ fun VideoPlayerScreen(
         )
         exoPlayer.seekTo(clamped)
         persistCurrentVideoMemory(positionOverrideMs = clamped)
+    }
+
+    fun maybePerformDebouncedScrubSeek(targetMs: Long) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastLiveScrubSeekMs >= 125L) {
+            lastLiveScrubSeekMs = now
+            val maxDuration = exoPlayer.duration.takeIf { it > 0L } ?: durationMs.coerceAtLeast(1000L)
+            val clamped = targetMs.coerceIn(0L, maxDuration)
+            exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+            exoPlayer.seekTo(clamped)
+        }
     }
 
     fun attachSubtitleUriToPlayer(subUri: Uri, subMime: String, subLabel: String, localPath: String? = null) {
@@ -1217,8 +1251,168 @@ fun VideoPlayerScreen(
         return true
     }
 
+    val remoteInputModeManager = LocalInputModeManager.current
+    val remoteLocalView = LocalView.current
+    var isTopHudFocused by remember { mutableStateOf(false) }
+    var isBottomHudFocused by remember { mutableStateOf(false) }
+    var pendingFocusControls by remember { mutableStateOf(false) }
+    val playPauseFocusRequester = remember { FocusRequester() }
+    val consumedRemoteKeys = remember { mutableSetOf<Int>() }
+
+    LaunchedEffect(isControlsVisible) {
+        if (!isControlsVisible) {
+            isTopHudFocused = false
+            isBottomHudFocused = false
+            pendingFocusControls = false
+        }
+    }
+
+    LaunchedEffect(isControlsVisible, pendingFocusControls) {
+        if (isControlsVisible && pendingFocusControls) {
+            delay(50L)
+            runCatching { playPauseFocusRequester.requestFocus() }
+            pendingFocusControls = false
+        }
+    }
+
+    fun performRemoteRelativeSeek(deltaMs: Long) {
+        val maxDuration = exoPlayer.duration.takeIf { it > 0L } ?: durationMs.coerceAtLeast(1000L)
+        val nextPos = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, maxDuration)
+        performSeek(nextPos)
+        val seconds = (deltaMs / 1000L).toInt()
+        showCenterToast(if (seconds >= 0) "+${seconds}s" else "${seconds}s")
+        isControlsVisible = true
+        lastInteractionTick++
+    }
+
+    fun togglePlayPauseFromRemote() {
+        if (exoPlayer.isPlaying) {
+            exoPlayer.pause()
+            showCenterToast("Paused")
+        } else {
+            if (exoPlayer.playbackState == Player.STATE_ENDED) exoPlayer.seekTo(0L)
+            exoPlayer.play()
+            showCenterToast("Playing")
+        }
+        isControlsVisible = true
+        lastInteractionTick++
+    }
+
+    fun handleHardwareRemoteKey(event: KeyEvent): Boolean {
+        if (isInPipMode) return false
+        val hasBlockingOverlay = showGesturesGuide ||
+            showLeaveConfirmDialog ||
+            showDecoderDialog ||
+            showSleepTimerDialog ||
+            activeDrawer != PlayerDrawerType.NONE ||
+            showSpeedBar ||
+            showSubtitleSyncBar ||
+            pendingResumePromptMs != null
+
+        val keyCode = event.keyCode
+        if (event.action == KeyEvent.ACTION_UP) {
+            return consumedRemoteKeys.remove(keyCode)
+        }
+        if (event.action != KeyEvent.ACTION_DOWN) return false
+
+        // Always handle dedicated hardware media keys when no modal dialog is open
+        when (keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                if (hasBlockingOverlay || isScreenLocked) return false
+                consumedRemoteKeys.add(keyCode)
+                togglePlayPauseFromRemote()
+                return true
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                if (hasBlockingOverlay || isScreenLocked) return false
+                consumedRemoteKeys.add(keyCode)
+                if (exoPlayer.playbackState == Player.STATE_ENDED) exoPlayer.seekTo(0L)
+                exoPlayer.play()
+                showCenterToast("Playing")
+                isControlsVisible = true
+                lastInteractionTick++
+                return true
+            }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                if (hasBlockingOverlay || isScreenLocked) return false
+                consumedRemoteKeys.add(keyCode)
+                exoPlayer.pause()
+                showCenterToast("Paused")
+                isControlsVisible = true
+                lastInteractionTick++
+                return true
+            }
+            KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                if (hasBlockingOverlay || isScreenLocked) return false
+                consumedRemoteKeys.add(keyCode)
+                performRemoteRelativeSeek(-10_000L)
+                return true
+            }
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                if (hasBlockingOverlay || isScreenLocked) return false
+                consumedRemoteKeys.add(keyCode)
+                performRemoteRelativeSeek(10_000L)
+                return true
+            }
+        }
+
+        if (hasBlockingOverlay) return false
+
+        // Switch Compose cleanly into Keyboard mode on D-Pad press so focus highlights appear on TV
+        remoteInputModeManager.requestKeyboardModeSafely()
+
+        if (isScreenLocked) {
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                keyCode == KeyEvent.KEYCODE_ENTER ||
+                keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+                keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+            ) {
+                isControlsVisible = true
+                lastInteractionTick++
+                return true
+            }
+            return false
+        }
+
+        val controlsHaveFocus = isControlsVisible && (isTopHudFocused || isBottomHudFocused)
+        if (controlsHaveFocus) {
+            // Let focused HUD buttons handle D-Pad navigation and activation naturally
+            lastInteractionTick++
+            return false
+        }
+
+        return when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                consumedRemoteKeys.add(keyCode)
+                togglePlayPauseFromRemote()
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                consumedRemoteKeys.add(keyCode)
+                performRemoteRelativeSeek(-10_000L)
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                consumedRemoteKeys.add(keyCode)
+                performRemoteRelativeSeek(10_000L)
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                consumedRemoteKeys.add(keyCode)
+                isControlsVisible = true
+                lastInteractionTick++
+                pendingFocusControls = true
+                true
+            }
+            else -> false
+        }
+    }
+
     val latestHandleHardwareVolumeKey by rememberUpdatedState<(KeyEvent) -> Boolean> { event ->
         handleHardwareVolumeKey(event)
+    }
+    val latestHandleHardwareRemoteKey by rememberUpdatedState<(KeyEvent) -> Boolean> { event ->
+        handleHardwareRemoteKey(event)
     }
 
     DisposableEffect(activity) {
@@ -1227,8 +1421,12 @@ fun VideoPlayerScreen(
             mainActivity.setPlayerVolumeKeyHandler { event ->
                 latestHandleHardwareVolumeKey(event)
             }
+            mainActivity.setPlayerRemoteKeyHandler { event ->
+                latestHandleHardwareRemoteKey(event)
+            }
             onDispose {
                 mainActivity.setPlayerVolumeKeyHandler(null)
+                mainActivity.setPlayerRemoteKeyHandler(null)
             }
         } else {
             val window = activity?.window
@@ -1237,6 +1435,7 @@ fun VideoPlayerScreen(
                 window.callback = object : Window.Callback by originalCallback {
                     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                         if (latestHandleHardwareVolumeKey(event)) return true
+                        if (latestHandleHardwareRemoteKey(event)) return true
                         return originalCallback.dispatchKeyEvent(event)
                     }
                 }
@@ -1670,6 +1869,12 @@ fun VideoPlayerScreen(
                 showSpeedBar = false
             } else if (showSubtitleSyncBar) {
                 showSubtitleSyncBar = false
+            } else if (isControlsVisible &&
+                (remoteInputModeManager.inputMode == InputMode.Keyboard || !remoteLocalView.isInTouchMode)
+            ) {
+                isControlsVisible = false
+                isTopHudFocused = false
+                isBottomHudFocused = false
             } else {
                 requestPlayerExit()
             }
@@ -2087,6 +2292,7 @@ fun VideoPlayerScreen(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                isExoBuffering = playbackState == Player.STATE_BUFFERING
                 if (exoPlayer.duration > 0) {
                     durationMs = exoPlayer.duration
                     chapters = buildVideoChapters(exoPlayer.mediaMetadata, durationMs, latestCombinedRawChapters)
@@ -2225,7 +2431,10 @@ fun VideoPlayerScreen(
             val pendingTarget = pendingSeekPositionMs
             if (pendingTarget != null) {
                 val elapsedSinceSeek = System.currentTimeMillis() - pendingSeekTimestampMs
-                if (abs(pos - pendingTarget) <= 500L || elapsedSinceSeek >= 2000L) {
+                val landedOnKeyframe = exoPlayer.playbackState == Player.STATE_READY &&
+                    !exoPlayer.isLoading &&
+                    elapsedSinceSeek >= 350L
+                if (abs(pos - pendingTarget) <= 500L || landedOnKeyframe || elapsedSinceSeek >= 2000L) {
                     pendingSeekPositionMs = null
                     if (!isScrubbing) {
                         currentPositionMs = pos
@@ -2458,6 +2667,16 @@ fun VideoPlayerScreen(
             ) {
                 exoPlayer.seekTo(exoPlayer.currentPosition.coerceAtLeast(0L))
             }
+        }
+    }
+
+    // Show subtle loading indicator only if buffering persists longer than 300ms
+    LaunchedEffect(isExoBuffering) {
+        if (isExoBuffering) {
+            delay(300L)
+            showBufferingSpinner = true
+        } else {
+            showBufferingSpinner = false
         }
     }
 
@@ -2831,6 +3050,7 @@ fun VideoPlayerScreen(
                                                         isHorizontalSwipeScrubbing = true
                                                         isSeekbarScrubbing = false
                                                         scrubPositionMs = scrubStartPosMs
+                                                        lastLiveScrubSeekMs = 0L
                                                         exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
                                                         ActiveGestureType.SCRUB
                                                     }
@@ -2881,6 +3101,7 @@ fun VideoPlayerScreen(
                                                 val deltaMs = (normalizedDx * baseScrubRangeMs * sensitivityScale).toLong()
                                                 targetScrubMs = (scrubStartPosMs + deltaMs).coerceIn(0L, durationMs)
                                                 scrubPositionMs = targetScrubMs
+                                                maybePerformDebouncedScrubSeek(targetScrubMs)
                                                 val activeChapter = findChapterForPosition(chapters, targetScrubMs)
                                                 val scrubBanner = CenterBannerState.Scrub(
                                                     targetTimeMs = targetScrubMs,
@@ -2906,7 +3127,7 @@ fun VideoPlayerScreen(
                                 exoPlayer.setPlaybackSpeed(playbackSpeed)
                             }
                             if (gestureType == ActiveGestureType.SCRUB) {
-                                performSeek(targetScrubMs, useExactSeek = true)
+                                performSeek(targetScrubMs, useExactSeek = false)
                                 isHorizontalSwipeScrubbing = false
                                 centerBanner = null
                             } else if (isHorizontalSwipeScrubbing) {
@@ -3154,6 +3375,32 @@ fun VideoPlayerScreen(
                 },
                 modifier = Modifier.testTag("right_edge_brightness_slider")
             )
+        }
+
+        // Subtle buffering indicator shown only when rebuffering exceeds 300ms
+        AnimatedVisibility(
+            visible = showBufferingSpinner && !isInPipMode && !isScrubbing && pendingResumePromptMs == null && centerBanner == null,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.Center)
+                .zIndex(14f)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF0E1320).copy(alpha = 0.62f))
+                    .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+            ) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    trackColor = Color.White.copy(alpha = 0.20f),
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(30.dp)
+                )
+            }
         }
 
         // Exact Center Action Feedback / Seek / Zoom Pill (`Alignment.Center`)
@@ -3418,6 +3665,9 @@ fun VideoPlayerScreen(
                             indication = null,
                             onClick = { lastInteractionTick++ }
                         )
+                        .onFocusChanged { focusState ->
+                            isTopHudFocused = focusState.hasFocus
+                        }
                         .windowInsetsPadding(WindowInsets.safeDrawing)
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
@@ -3430,6 +3680,7 @@ fun VideoPlayerScreen(
                             onClick = { requestPlayerExit() },
                             modifier = Modifier
                                 .size(48.dp)
+                                .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                 .testTag("player_back_button")
                         ) {
                             Icon(
@@ -3464,6 +3715,7 @@ fun VideoPlayerScreen(
                             },
                             modifier = Modifier
                                 .size(48.dp)
+                                .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                 .testTag("player_audio_track_button")
                         ) {
                             Icon(
@@ -3487,6 +3739,7 @@ fun VideoPlayerScreen(
                             },
                             modifier = Modifier
                                 .size(48.dp)
+                                .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                 .testTag("player_subtitles_button")
                         ) {
                             Icon(
@@ -3500,6 +3753,7 @@ fun VideoPlayerScreen(
                         Box(
                             modifier = Modifier
                                 .padding(horizontal = 4.dp)
+                                .tvFocusHighlight(shape = RoundedCornerShape(8.dp), scaleOnFocus = 1.06f, glowElevation = 0.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .border(1.2.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(8.dp))
                                 .background(Color.Black.copy(alpha = 0.45f))
@@ -3530,6 +3784,7 @@ fun VideoPlayerScreen(
                             },
                             modifier = Modifier
                                 .size(48.dp)
+                                .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                 .testTag("player_more_options_button")
                         ) {
                             Icon(
@@ -3977,6 +4232,9 @@ fun VideoPlayerScreen(
                                 )
                             )
                         )
+                        .onFocusChanged { focusState ->
+                            isBottomHudFocused = focusState.hasFocus
+                        }
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -4003,17 +4261,19 @@ fun VideoPlayerScreen(
                         abLoopEndMs = abRepeatEndMs,
                         onSeekStartOrUpdate = { targetMs ->
                             if (!isSeekbarScrubbing) {
+                                lastLiveScrubSeekMs = 0L
                                 exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
                             }
                             isHorizontalSwipeScrubbing = false
                             isSeekbarScrubbing = true
                             scrubPositionMs = targetMs
+                            maybePerformDebouncedScrubSeek(targetMs)
                             centerBanner = null
                             lastInteractionTick++
                         },
                         onSeekCommit = { targetMs ->
                             scrubPositionMs = targetMs
-                            performSeek(targetMs, useExactSeek = true)
+                            performSeek(targetMs, useExactSeek = false)
                             centerBanner = null
                             lastInteractionTick++
                             isSeekbarScrubbing = false
@@ -4155,6 +4415,7 @@ fun VideoPlayerScreen(
                                     onClick = onPreviousClick,
                                     modifier = Modifier
                                         .size(44.dp)
+                                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                         .testTag("player_previous_button")
                                 ) {
                                     Icon(
@@ -4169,6 +4430,7 @@ fun VideoPlayerScreen(
                                     onClick = onRewind10sClick,
                                     modifier = Modifier
                                         .size(44.dp)
+                                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                         .testTag("player_rewind_10s_button")
                                 ) {
                                     Icon(
@@ -4183,6 +4445,8 @@ fun VideoPlayerScreen(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
                                         .size(56.dp)
+                                        .focusRequester(playPauseFocusRequester)
+                                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f)
                                         .clip(CircleShape)
                                         .background(PlayerHudGlassBg)
                                         .border(1.dp, PlayerHudGlassBorder, CircleShape)
@@ -4201,6 +4465,7 @@ fun VideoPlayerScreen(
                                     onClick = onForward10sClick,
                                     modifier = Modifier
                                         .size(44.dp)
+                                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                         .testTag("player_forward_10s_button")
                                 ) {
                                     Icon(
@@ -4215,6 +4480,7 @@ fun VideoPlayerScreen(
                                     onClick = onNextClick,
                                     modifier = Modifier
                                         .size(44.dp)
+                                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                         .testTag("player_next_button")
                                 ) {
                                     Icon(
@@ -4238,6 +4504,7 @@ fun VideoPlayerScreen(
                                     modifier = Modifier
                                         .align(Alignment.CenterStart)
                                         .size(48.dp)
+                                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                         .testTag("lock_screen_controls_button")
                                 ) {
                                     Icon(
@@ -4257,6 +4524,7 @@ fun VideoPlayerScreen(
                                         onClick = onPipClick,
                                         modifier = Modifier
                                             .size(48.dp)
+                                            .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                             .testTag("pip_button")
                                     ) {
                                         Icon(
@@ -4271,6 +4539,7 @@ fun VideoPlayerScreen(
                                         onClick = onScaleModeClick,
                                         modifier = Modifier
                                             .size(48.dp)
+                                            .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                             .testTag("aspect_ratio_button")
                                     ) {
                                         Icon(
@@ -4285,6 +4554,7 @@ fun VideoPlayerScreen(
                                         onClick = onRotateClick,
                                         modifier = Modifier
                                             .size(48.dp)
+                                            .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                             .testTag("bottom_screen_rotation_button")
                                     ) {
                                         Icon(
@@ -4311,6 +4581,7 @@ fun VideoPlayerScreen(
                                 onClick = onLockClick,
                                 modifier = Modifier
                                     .size(48.dp)
+                                    .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                     .testTag("lock_screen_controls_button")
                             ) {
                                 Icon(
@@ -4330,6 +4601,7 @@ fun VideoPlayerScreen(
                                     onClick = onPreviousClick,
                                     modifier = Modifier
                                         .size(48.dp)
+                                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                         .testTag("player_previous_button")
                                 ) {
                                     Icon(
@@ -4344,6 +4616,7 @@ fun VideoPlayerScreen(
                                     onClick = onRewind10sClick,
                                     modifier = Modifier
                                         .size(48.dp)
+                                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                         .testTag("player_rewind_10s_button")
                                 ) {
                                     Icon(
@@ -4358,6 +4631,8 @@ fun VideoPlayerScreen(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
                                         .size(56.dp)
+                                        .focusRequester(playPauseFocusRequester)
+                                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f)
                                         .clip(CircleShape)
                                         .background(PlayerHudGlassBg)
                                         .border(1.dp, PlayerHudGlassBorder, CircleShape)
@@ -4376,6 +4651,7 @@ fun VideoPlayerScreen(
                                     onClick = onForward10sClick,
                                     modifier = Modifier
                                         .size(48.dp)
+                                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                         .testTag("player_forward_10s_button")
                                 ) {
                                     Icon(
@@ -4390,6 +4666,7 @@ fun VideoPlayerScreen(
                                     onClick = onNextClick,
                                     modifier = Modifier
                                         .size(48.dp)
+                                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                         .testTag("player_next_button")
                                 ) {
                                     Icon(
@@ -4410,6 +4687,7 @@ fun VideoPlayerScreen(
                                     onClick = onPipClick,
                                     modifier = Modifier
                                         .size(48.dp)
+                                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                         .testTag("pip_button")
                                 ) {
                                     Icon(
@@ -4424,6 +4702,7 @@ fun VideoPlayerScreen(
                                     onClick = onScaleModeClick,
                                     modifier = Modifier
                                         .size(48.dp)
+                                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                         .testTag("aspect_ratio_button")
                                 ) {
                                     Icon(
@@ -4545,16 +4824,18 @@ fun VideoPlayerScreen(
                 abLoopEndMs = abRepeatEndMs,
                 onSeekStartOrUpdate = { targetMs ->
                     if (!isSeekbarScrubbing) {
+                        lastLiveScrubSeekMs = 0L
                         exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
                     }
                     isHorizontalSwipeScrubbing = false
                     isSeekbarScrubbing = true
                     scrubPositionMs = targetMs
+                    maybePerformDebouncedScrubSeek(targetMs)
                     centerBanner = null
                 },
                 onSeekCommit = { targetMs ->
                     scrubPositionMs = targetMs
-                    performSeek(targetMs, useExactSeek = true)
+                    performSeek(targetMs, useExactSeek = false)
                     isSeekbarScrubbing = false
                 },
                 seekBarTestTag = "hidden_controls_wavy_seekbar",
@@ -5759,6 +6040,7 @@ private fun FrostedCircleHudButton(
     Box(
         modifier = modifier
             .size(size)
+            .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
             .clip(CircleShape)
             .background(bg)
             .border(borderWidth, borderColor, CircleShape)

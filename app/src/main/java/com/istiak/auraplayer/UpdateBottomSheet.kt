@@ -355,25 +355,27 @@ fun LiquidGlassUpdateDialog(
                                         .fillMaxWidth()
                                         .testTag("update_category_${section.category.name.lowercase()}")
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(categoryAccent.copy(alpha = if (isDark) 0.16f else 0.10f))
-                                            .border(
-                                                width = 0.8.dp,
-                                                color = categoryAccent.copy(alpha = 0.28f),
-                                                shape = CircleShape
+                                    if (section.category.label.isNotEmpty()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(categoryAccent.copy(alpha = if (isDark) 0.16f else 0.10f))
+                                                .border(
+                                                    width = 0.8.dp,
+                                                    color = categoryAccent.copy(alpha = 0.28f),
+                                                    shape = CircleShape
+                                                )
+                                                .padding(horizontal = 9.dp, vertical = 2.5.dp)
+                                        ) {
+                                            Text(
+                                                text = section.category.label,
+                                                color = categoryAccent,
+                                                fontSize = categoryHeaderSp,
+                                                fontWeight = FontWeight.Bold,
+                                                letterSpacing = 0.4.sp,
+                                                maxLines = 1
                                             )
-                                            .padding(horizontal = 9.dp, vertical = 2.5.dp)
-                                    ) {
-                                        Text(
-                                            text = section.category.label,
-                                            color = categoryAccent,
-                                            fontSize = categoryHeaderSp,
-                                            fontWeight = FontWeight.Bold,
-                                            letterSpacing = 0.4.sp,
-                                            maxLines = 1
-                                        )
+                                        }
                                     }
                                     section.items.forEach { bullet ->
                                         DynamicChangelogBulletRow(

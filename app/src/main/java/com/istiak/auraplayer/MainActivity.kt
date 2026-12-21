@@ -126,12 +126,14 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import coil.Coil
 import coil.annotation.ExperimentalCoilApi
 import com.istiak.auraplayer.ui.components.FrostedBackdropState
 import com.istiak.auraplayer.ui.components.LocalFrostedBackdropState
+import com.istiak.auraplayer.ui.components.isAndroidTvMode
 import com.istiak.auraplayer.ui.theme.AuraPlayerTheme
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 import kotlinx.coroutines.Dispatchers
@@ -325,9 +327,14 @@ class MainActivity : FragmentActivity() {
     private val showAuraShareRequestState = mutableStateOf(false)
     private val incomingVideoRequestState = mutableStateOf<IncomingVideoRequest?>(null)
     private var playerVolumeKeyHandler: ((KeyEvent) -> Boolean)? = null
+    private var playerRemoteKeyHandler: ((KeyEvent) -> Boolean)? = null
 
     fun setPlayerVolumeKeyHandler(handler: ((KeyEvent) -> Boolean)?) {
         playerVolumeKeyHandler = handler
+    }
+
+    fun setPlayerRemoteKeyHandler(handler: ((KeyEvent) -> Boolean)?) {
+        playerRemoteKeyHandler = handler
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -335,6 +342,20 @@ class MainActivity : FragmentActivity() {
         if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
             playerVolumeKeyHandler?.invoke(event) == true
         ) {
+            return true
+        }
+        val isPlayerRemoteKey = keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+            keyCode == KeyEvent.KEYCODE_ENTER ||
+            keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+            keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
+            keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+            keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_REWIND ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+        if (isPlayerRemoteKey && playerRemoteKeyHandler?.invoke(event) == true) {
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -432,6 +453,11 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         setTheme(R.style.Theme_AuraPlayer_Starting)
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            splashScreen.setOnExitAnimationListener { splashScreenView ->
+                splashScreenView.remove()
+            }
+        }
         enableEdgeToEdge()
         addOnPictureInPictureModeChangedListener { info ->
             isInPipModeState.value = info.isInPictureInPictureMode
@@ -439,7 +465,9 @@ class MainActivity : FragmentActivity() {
                 window.decorView.setBackgroundColor(android.graphics.Color.BLACK)
             }
         }
-        UpdateCheckWorker.schedulePeriodicCheck(applicationContext)
+        lifecycleScope.launch(Dispatchers.IO) {
+            UpdateCheckWorker.schedulePeriodicCheck(applicationContext)
+        }
         processIncomingIntent(intent)
 
         setContent {
@@ -614,7 +642,8 @@ fun AuraPlayerApp(
     var vaultVideos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
     var mountedStorageVolumes by remember { mutableStateOf(discoverMountedStorageVolumes(activity)) }
     var selectedStorageVolumeId by rememberSaveable { mutableStateOf(PRIMARY_STORAGE_VOLUME_ID) }
-    var isScanning by remember { mutableStateOf(false) }
+    var isScanning by remember { mutableStateOf(true) }
+    var hasLoadedOnce by rememberSaveable { mutableStateOf(false) }
     var hasAutoSeededOnce by rememberSaveable { mutableStateOf(false) }
     var pendingRenameRequest by remember { mutableStateOf<Pair<VideoItem, String>?>(null) }
     var pendingVaultMoveVideos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
@@ -992,6 +1021,7 @@ fun AuraPlayerApp(
             }
             allVideos = scanned
             vaultVideos = vaultManager.getVaultVideos()
+            hasLoadedOnce = true
             isScanning = false
 
             // Asynchronously extract exact durations & dimensions via MediaMetadataRetriever when missing
@@ -2421,6 +2451,66 @@ fun AuraPlayerApp(
                                     }
                                 }
                             },
+                            onRestoreVideosBatch = { targets, onProgress, onComplete ->
+                                coroutineScope.launch {
+                                    val total = targets.size
+                                    var restoredCount = 0
+                                    withContext(Dispatchers.IO) {
+                                        targets.forEachIndexed { index, vaultVid ->
+                                            if (vaultManager.unlockVideo(vaultVid)) {
+                                                restoredCount++
+                                            }
+                                            val done = index + 1
+                                            withContext(Dispatchers.Main) {
+                                                onProgress(done, total)
+                                            }
+                                        }
+                                    }
+                                    vaultVideos = vaultManager.getVaultVideos()
+                                    if (restoredCount > 0) {
+                                        refreshAllVideos(autoSeedIfEmpty = false)
+                                        val msg = if (restoredCount == 1 && total == 1) {
+                                            "Restored to ${targets.first().folderName}"
+                                        } else {
+                                            "Restored $restoredCount of $total videos"
+                                        }
+                                        vaultToastEvent = VaultToastEvent(
+                                            message = msg,
+                                            type = VaultToastType.RESTORE
+                                        )
+                                    } else {
+                                        snackbarHostState.showSnackbar("Unable to restore selected videos")
+                                    }
+                                    onComplete()
+                                }
+                            },
+                            onDeleteVideosBatch = { targets, onProgress, onComplete ->
+                                coroutineScope.launch {
+                                    val total = targets.size
+                                    var deletedCount = 0
+                                    withContext(Dispatchers.IO) {
+                                        targets.forEachIndexed { index, vaultVid ->
+                                            if (vaultManager.deleteVaultVideoPermanently(vaultVid)) {
+                                                deletedCount++
+                                            }
+                                            val done = index + 1
+                                            withContext(Dispatchers.Main) {
+                                                onProgress(done, total)
+                                            }
+                                        }
+                                    }
+                                    vaultVideos = vaultManager.getVaultVideos()
+                                    val msg = if (deletedCount == 1 && total == 1) {
+                                        "Deleted 1 video permanently"
+                                    } else if (deletedCount > 0) {
+                                        "Deleted $deletedCount of $total videos permanently"
+                                    } else {
+                                        "Unable to delete selected videos"
+                                    }
+                                    snackbarHostState.showSnackbar(msg)
+                                    onComplete()
+                                }
+                            },
                             isBiometricPromptShowing = isBiometricPromptShowing,
                             isBiometricUnlockEnabled = settings.biometricVaultLockEnabled,
                             onVaultPinSavedRecord = { encryptedRecord ->
@@ -2461,6 +2551,34 @@ fun AuraPlayerApp(
                 }
             }
             else -> {
+                val isTvMode = remember(activity) { isAndroidTvMode(activity) }
+                if (isTvMode) {
+                    TvHomeScreen(
+                        videos = allVideos,
+                        folders = folders,
+                        settings = settings,
+                        playbackProgress = playbackProgress,
+                        searchQuery = searchQuery,
+                        hasMediaPermission = hasMediaPermission,
+                        isLoading = isScanning,
+                        hasLoadedOnce = hasLoadedOnce,
+                        onRequestPermission = { permissionLauncher.launch(requiredPermission) },
+                        onSearchQueryChange = { searchQuery = it },
+                        onOpenSettings = {
+                            settingsReturnScreen = ActiveOverlayScreen.NONE
+                            overlayScreen = ActiveOverlayScreen.SETTINGS
+                        },
+                        onOpenWifiTransfer = {
+                            showWifiTransferSheet = true
+                        },
+                        onPlayVideo = { vid, list ->
+                            launchPlayer(vid, list)
+                        },
+                        onResumeContinueWatching = { vid ->
+                            launchPlayer(vid, allVideos, forceResumeOnStart = true)
+                        }
+                    )
+                } else {
                 Box(modifier = Modifier.fillMaxSize()) {
                     PastelMeshBackground(modifier = Modifier.fillMaxSize()) {
                         Scaffold(
@@ -2507,6 +2625,7 @@ fun AuraPlayerApp(
                                 searchQuery = searchQuery,
                                 hasMediaPermission = hasMediaPermission,
                                 isLoading = isScanning,
+                                hasLoadedOnce = hasLoadedOnce,
                                 selectedIds = selectedVideoIds,
                                 onToggleVideoSelection = { video ->
                                     selectedVideoIds = if (video.id in selectedVideoIds) {
@@ -2946,6 +3065,7 @@ fun AuraPlayerApp(
                     }
                     }
                 }
+                }
             }
         }
     }
@@ -3138,11 +3258,14 @@ fun AuraPlayerApp(
 
         AnimatedVisibility(
             visible = showSplash,
-            enter = fadeIn(animationSpec = tween(durationMillis = 300)),
-            exit = fadeOut(animationSpec = tween(durationMillis = 300)) +
-                scaleOut(targetScale = 1.04f, animationSpec = tween(durationMillis = 300))
+            enter = fadeIn(animationSpec = snap()),
+            exit = fadeOut(animationSpec = tween(durationMillis = 280)) +
+                scaleOut(targetScale = 1.03f, animationSpec = tween(durationMillis = 280))
         ) {
-            SplashScreen(onSplashFinished = { showSplash = false })
+            SplashScreen(
+                isReadyToDismiss = hasLoadedOnce || !hasMediaPermission,
+                onSplashFinished = { showSplash = false }
+            )
         }
     }
 }

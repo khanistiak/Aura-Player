@@ -93,6 +93,7 @@ import com.istiak.auraplayer.ui.components.FrostedGlassSurface
 import com.istiak.auraplayer.ui.components.LocalFrostedBackdropState
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
 import com.istiak.auraplayer.ui.components.ScrollAwareGlassLayoutState
+import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 import com.istiak.auraplayer.ui.theme.MxBlueAccent
 import kotlinx.coroutines.delay
@@ -229,6 +230,7 @@ fun LiquidGlassHeaderContent(
                         onClick = onNavigateBack,
                         modifier = Modifier
                             .size(38.dp)
+                            .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                             .testTag("directory_back_button")
                     ) {
                         Icon(
@@ -275,6 +277,7 @@ fun LiquidGlassHeaderContent(
                         onClick = onOpenWifiTransfer,
                         modifier = Modifier
                             .size(38.dp)
+                            .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                             .testTag("top_aura_share_active_button")
                     ) {
                         Box(contentAlignment = Alignment.Center) {
@@ -305,6 +308,7 @@ fun LiquidGlassHeaderContent(
                     onClick = onOpenVault,
                     modifier = Modifier
                         .size(38.dp)
+                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                         .testTag("top_vault_button")
                 ) {
                     Icon(
@@ -319,6 +323,7 @@ fun LiquidGlassHeaderContent(
                     onClick = onToggleSearch,
                     modifier = Modifier
                         .size(38.dp)
+                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                         .testTag("top_search_button")
                 ) {
                     Icon(
@@ -333,6 +338,7 @@ fun LiquidGlassHeaderContent(
                     onClick = onOpenSortDialog,
                     modifier = Modifier
                         .size(38.dp)
+                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                         .testTag("top_sort_options_button")
                 ) {
                     Icon(
@@ -347,6 +353,7 @@ fun LiquidGlassHeaderContent(
                     onClick = onOpenSettings,
                     modifier = Modifier
                         .size(38.dp)
+                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                         .testTag("top_settings_button")
                 ) {
                     Icon(
@@ -362,6 +369,7 @@ fun LiquidGlassHeaderContent(
                         onClick = { showOverflowMenu = true },
                         modifier = Modifier
                             .size(38.dp)
+                            .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                             .testTag("top_overflow_menu_button")
                     ) {
                         Icon(
@@ -738,6 +746,7 @@ fun LiquidGlassHeaderContent(
                             },
                             modifier = Modifier
                                 .size(28.dp)
+                                .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                                 .testTag("clear_search_button")
                         ) {
                             Icon(
@@ -780,6 +789,7 @@ fun LiquidGlassHeaderContent(
                         }
                         Box(
                             modifier = Modifier
+                                .tvFocusHighlight(shape = RoundedCornerShape(999.dp), scaleOnFocus = 1.05f, glowElevation = 0.dp)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(chipBg)
                                 .border(1.dp, chipBorder, RoundedCornerShape(999.dp))
@@ -1106,6 +1116,7 @@ fun LiquidGlassBottomNavPill(
                             modifier = Modifier
                                 .width(tabSlotWidth)
                                 .height(48.dp)
+                                .tvFocusHighlight(shape = RoundedCornerShape(50), scaleOnFocus = 1.04f, glowElevation = 0.dp)
                                 .clip(RoundedCornerShape(50))
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
@@ -1194,6 +1205,7 @@ fun LiquidGlassBottomNavPill(
                         scaleY = pressScale
                     }
                     .size(58.dp)
+                    .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f)
                     .clickable(
                         interactionSource = playInteractionSource,
                         indication = null,

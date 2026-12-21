@@ -7,6 +7,7 @@ import android.net.Uri
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -15,11 +16,17 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -52,6 +59,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Folder
@@ -63,16 +71,19 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.EnhancedEncryption
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockClock
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -152,6 +163,16 @@ fun VaultScreen(
     onPlayVaultVideo: (VideoItem, List<VideoItem>) -> Unit,
     onRestoreToGallery: (VideoItem) -> Unit,
     onDeletePermanently: (VideoItem) -> Unit,
+    onRestoreVideosBatch: (
+        videos: List<VideoItem>,
+        onProgress: (completed: Int, total: Int) -> Unit,
+        onComplete: () -> Unit
+    ) -> Unit = { _, _, onComplete -> onComplete() },
+    onDeleteVideosBatch: (
+        videos: List<VideoItem>,
+        onProgress: (completed: Int, total: Int) -> Unit,
+        onComplete: () -> Unit
+    ) -> Unit = { _, _, onComplete -> onComplete() },
     isBiometricPromptShowing: Boolean = false,
     isBiometricUnlockEnabled: Boolean = true,
     onVaultPinSavedRecord: (String) -> Unit = {},
@@ -201,12 +222,24 @@ fun VaultScreen(
     }
     BackHandler { handleExitVault() }
 
+    val hapticFeedback = LocalHapticFeedback.current
     var showVaultOverflowMenu by remember { mutableStateOf(false) }
     var showImportPickerSheet by remember { mutableStateOf(false) }
-    var pendingUnhideVideo by remember { mutableStateOf<VideoItem?>(null) }
-    var pendingDeleteVideo by remember { mutableStateOf<VideoItem?>(null) }
+    var selectedVaultIds by remember { mutableStateOf(emptySet<String>()) }
+    val isSelectionMode = selectedVaultIds.isNotEmpty()
+    var showBatchDeleteConfirmDialog by remember { mutableStateOf(false) }
+    var isBatchOperationRunning by remember { mutableStateOf(false) }
+    var batchOperationLabel by remember { mutableStateOf("") }
+    var batchProgressCompleted by remember { mutableIntStateOf(0) }
+    var batchProgressTotal by remember { mutableIntStateOf(0) }
     val imageLoader = rememberVideoImageLoader()
     val vaultManager = remember(context) { PrivateVaultManager(context.applicationContext) }
+
+    BackHandler(enabled = isSelectionMode) {
+        if (!isBatchOperationRunning) {
+            selectedVaultIds = emptySet()
+        }
+    }
 
     // Reset navigation guard on resume, lock on Activity background (ON_STOP),
     // and lock on dispose only when truly leaving the Vault (not navigating into Settings).
@@ -288,6 +321,37 @@ fun VaultScreen(
                 vaultFilePath = pFile.absolutePath,
                 vaultThumbnailPath = thumbPath
             )
+        }
+    }
+
+    LaunchedEffect(resolvedVaultVideos, showUnlockedVaultContent) {
+        if (!showUnlockedVaultContent) {
+            selectedVaultIds = emptySet()
+            showBatchDeleteConfirmDialog = false
+        } else if (selectedVaultIds.isNotEmpty()) {
+            val validKeys = resolvedVaultVideos.map { vaultSelectionKey(it) }.toSet()
+            val pruned = selectedVaultIds.intersect(validKeys)
+            if (pruned.size != selectedVaultIds.size) {
+                selectedVaultIds = pruned
+            }
+        }
+    }
+
+    val allVaultKeys = remember(resolvedVaultVideos) {
+        resolvedVaultVideos.map { vaultSelectionKey(it) }.toSet()
+    }
+    val allSelected = isSelectionMode &&
+        allVaultKeys.isNotEmpty() &&
+        selectedVaultIds.size >= allVaultKeys.size
+    val selectedVaultVideos = remember(resolvedVaultVideos, selectedVaultIds) {
+        resolvedVaultVideos.filter { vaultSelectionKey(it) in selectedVaultIds }
+    }
+
+    val toggleVaultSelection: (String) -> Unit = { key ->
+        selectedVaultIds = if (key in selectedVaultIds) {
+            selectedVaultIds - key
+        } else {
+            selectedVaultIds + key
         }
     }
 
@@ -423,19 +487,36 @@ fun VaultScreen(
                         )
                         .testTag("vault_videos_list")
                 ) {
-                    items(resolvedVaultVideos, key = { it.id }) { vaultVideo ->
+                    items(
+                        items = resolvedVaultVideos,
+                        key = { vaultSelectionKey(it) }
+                    ) { vaultVideo ->
+                        val itemKey = vaultSelectionKey(vaultVideo)
+                        val isSelected = itemKey in selectedVaultIds
                         VaultVideoGlassCard(
                             video = vaultVideo,
                             imageLoader = imageLoader,
-                            onPlay = {
-                                val directUri = vaultVideo.vaultFilePath
-                                    ?.let { Uri.fromFile(File(it)) }
-                                    ?: vaultVideo.uri
-                                val playable = vaultVideo.copy(uri = directUri)
-                                onPlayVaultVideo(playable, resolvedVaultVideos)
+                            isSelectionMode = isSelectionMode,
+                            isSelected = isSelected,
+                            onClick = {
+                                if (isSelectionMode) {
+                                    if (!isBatchOperationRunning) {
+                                        toggleVaultSelection(itemKey)
+                                    }
+                                } else {
+                                    val directUri = vaultVideo.vaultFilePath
+                                        ?.let { Uri.fromFile(File(it)) }
+                                        ?: vaultVideo.uri
+                                    val playable = vaultVideo.copy(uri = directUri)
+                                    onPlayVaultVideo(playable, resolvedVaultVideos)
+                                }
                             },
-                            onRequestUnhide = { pendingUnhideVideo = vaultVideo },
-                            onRequestDelete = { pendingDeleteVideo = vaultVideo }
+                            onLongClick = {
+                                if (!isBatchOperationRunning) {
+                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    toggleVaultSelection(itemKey)
+                                }
+                            }
                         )
                     }
                 }
@@ -449,211 +530,286 @@ fun VaultScreen(
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 10.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        IconButton(
-                            onClick = handleExitVault,
+                AnimatedContent(
+                    targetState = isSelectionMode && showUnlockedVaultContent,
+                    transitionSpec = {
+                        fadeIn(animationSpec = tween(180)) togetherWith fadeOut(animationSpec = tween(140))
+                    },
+                    label = "vault_header_mode"
+                ) { selectionHeaderActive ->
+                    if (selectionHeaderActive) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             modifier = Modifier
-                                .size(40.dp)
-                                .testTag("vault_back_button")
+                                .fillMaxWidth()
+                                .padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 10.dp)
+                                .testTag("vault_selection_top_bar")
                         ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Back",
-                                tint = palette.brandTitleColor
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Private Vault",
-                                fontSize = 21.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.brandTitleColor,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(modifier = Modifier.height(3.dp))
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier.weight(1f)
                             ) {
-                                if (showUnlockedVaultContent) {
-                                    val countLabel = when (resolvedVaultVideos.size) {
-                                        0 -> "0 items"
-                                        1 -> "1 item"
-                                        else -> "${resolvedVaultVideos.size} items"
-                                    }
-                                    Text(
-                                        text = countLabel,
-                                        color = palette.secondaryText,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.testTag("vault_header_item_count")
-                                    )
-                                    Text(
-                                        text = "•",
-                                        color = palette.secondaryText.copy(alpha = 0.6f),
-                                        fontSize = 11.sp
-                                    )
-                                }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
+                                IconButton(
+                                    onClick = {
+                                        if (!isBatchOperationRunning) {
+                                            selectedVaultIds = emptySet()
+                                        }
+                                    },
+                                    enabled = !isBatchOperationRunning,
                                     modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(
-                                            if (isDark) Color(0xFF1D4ED8).copy(alpha = 0.24f)
-                                            else Color(0xFF2563EB).copy(alpha = 0.11f)
-                                        )
-                                        .border(
-                                            width = 0.7.dp,
-                                            color = if (isDark) Color(0xFF60A5FA).copy(alpha = 0.35f)
-                                            else Color(0xFF2563EB).copy(alpha = 0.22f),
-                                            shape = CircleShape
-                                        )
-                                        .padding(horizontal = 8.dp, vertical = 2.dp)
-                                        .testTag("vault_keystore_badge")
+                                        .size(48.dp)
+                                        .testTag("vault_selection_close_button")
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.VerifiedUser,
-                                        contentDescription = null,
-                                        tint = if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB),
-                                        modifier = Modifier.size(12.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(3.dp))
-                                    Text(
-                                        text = "Protected with Keystore",
-                                        color = if (isDark) Color(0xFFDBEAFE) else Color(0xFF1D4ED8),
-                                        fontSize = 10.sp,
-                                        lineHeight = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        softWrap = false
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Cancel selection",
+                                        tint = palette.brandTitleColor
                                     )
                                 }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.width(4.dp))
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        IconButton(
-                            onClick = handleOpenPrivateFolderSettings,
-                            modifier = Modifier
-                                .size(40.dp)
-                                .testTag("vault_settings_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Settings,
-                                contentDescription = "Private Vault Settings",
-                                tint = palette.brandTitleColor
-                            )
-                        }
-
-                        Box {
-                            IconButton(
-                                onClick = { showVaultOverflowMenu = true },
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .testTag("vault_more_menu_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.MoreVert,
-                                    contentDescription = "More Vault Options",
-                                    tint = palette.brandTitleColor
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "${selectedVaultIds.size} selected",
+                                    fontSize = 19.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.brandTitleColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("vault_selection_count_label")
                                 )
                             }
-                            DropdownMenu(
-                                expanded = showVaultOverflowMenu,
-                                onDismissRequest = { showVaultOverflowMenu = false },
-                                containerColor = palette.sheetBackground
+
+                            TextButton(
+                                onClick = {
+                                    if (!isBatchOperationRunning) {
+                                        selectedVaultIds = if (allSelected) {
+                                            emptySet()
+                                        } else {
+                                            allVaultKeys
+                                        }
+                                    }
+                                },
+                                enabled = !isBatchOperationRunning,
+                                modifier = Modifier.testTag("vault_select_all_button")
                             ) {
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = "Private Vault Settings",
-                                            color = palette.primaryText,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                    },
-                                    leadingIcon = {
+                                Text(
+                                    text = if (allSelected) "Deselect All" else "Select All",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 10.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                IconButton(
+                                    onClick = handleExitVault,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("vault_back_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = "Back",
+                                        tint = palette.brandTitleColor
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Private Vault",
+                                        fontSize = 21.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.brandTitleColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        if (showUnlockedVaultContent) {
+                                            val countLabel = when (resolvedVaultVideos.size) {
+                                                0 -> "0 items"
+                                                1 -> "1 item"
+                                                else -> "${resolvedVaultVideos.size} items"
+                                            }
+                                            Text(
+                                                text = countLabel,
+                                                color = palette.secondaryText,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                modifier = Modifier.testTag("vault_header_item_count")
+                                            )
+                                            Text(
+                                                text = "•",
+                                                color = palette.secondaryText.copy(alpha = 0.6f),
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (isDark) Color(0xFF1D4ED8).copy(alpha = 0.24f)
+                                                    else Color(0xFF2563EB).copy(alpha = 0.11f)
+                                                )
+                                                .border(
+                                                    width = 0.7.dp,
+                                                    color = if (isDark) Color(0xFF60A5FA).copy(alpha = 0.35f)
+                                                    else Color(0xFF2563EB).copy(alpha = 0.22f),
+                                                    shape = CircleShape
+                                                )
+                                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                                .testTag("vault_keystore_badge")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.VerifiedUser,
+                                                contentDescription = null,
+                                                tint = if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB),
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(3.dp))
+                                            Text(
+                                                text = "Protected with Keystore",
+                                                color = if (isDark) Color(0xFFDBEAFE) else Color(0xFF1D4ED8),
+                                                fontSize = 10.sp,
+                                                lineHeight = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.width(4.dp))
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                IconButton(
+                                    onClick = handleOpenPrivateFolderSettings,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("vault_settings_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Settings,
+                                        contentDescription = "Private Vault Settings",
+                                        tint = palette.brandTitleColor
+                                    )
+                                }
+
+                                Box {
+                                    IconButton(
+                                        onClick = { showVaultOverflowMenu = true },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("vault_more_menu_button")
+                                    ) {
                                         Icon(
-                                            imageVector = Icons.Filled.Security,
-                                            contentDescription = null,
+                                            imageVector = Icons.Filled.MoreVert,
+                                            contentDescription = "More Vault Options",
                                             tint = palette.brandTitleColor
                                         )
-                                    },
-                                    onClick = {
-                                        showVaultOverflowMenu = false
-                                        handleOpenPrivateFolderSettings()
-                                    },
-                                    modifier = Modifier.testTag("vault_menu_private_folder_settings")
-                                )
-                                if (isSecureFolderSettingsHidden) {
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = "Unhide Private Vault Settings",
-                                                color = palette.primaryText,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = Icons.Filled.Visibility,
-                                                contentDescription = null,
-                                                tint = palette.brandTitleColor
-                                            )
-                                        },
-                                        onClick = {
-                                            showVaultOverflowMenu = false
-                                            onUnhideSecureFolderSettings()
-                                        },
-                                        modifier = Modifier.testTag("vault_menu_unhide_secure_settings")
-                                    )
-                                }
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = "Settings",
-                                            color = palette.primaryText,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Filled.Settings,
-                                            contentDescription = null,
-                                            tint = palette.secondaryText
-                                        )
-                                    },
-                                    onClick = {
-                                        showVaultOverflowMenu = false
-                                        handleOpenSettings()
                                     }
-                                )
+                                    DropdownMenu(
+                                        expanded = showVaultOverflowMenu,
+                                        onDismissRequest = { showVaultOverflowMenu = false },
+                                        containerColor = palette.sheetBackground
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "Private Vault Settings",
+                                                    color = palette.primaryText,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Security,
+                                                    contentDescription = null,
+                                                    tint = palette.brandTitleColor
+                                                )
+                                            },
+                                            onClick = {
+                                                showVaultOverflowMenu = false
+                                                handleOpenPrivateFolderSettings()
+                                            },
+                                            modifier = Modifier.testTag("vault_menu_private_folder_settings")
+                                        )
+                                        if (isSecureFolderSettingsHidden) {
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        text = "Unhide Private Vault Settings",
+                                                        color = palette.primaryText,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Visibility,
+                                                        contentDescription = null,
+                                                        tint = palette.brandTitleColor
+                                                    )
+                                                },
+                                                onClick = {
+                                                    showVaultOverflowMenu = false
+                                                    onUnhideSecureFolderSettings()
+                                                },
+                                                modifier = Modifier.testTag("vault_menu_unhide_secure_settings")
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "Settings",
+                                                    color = palette.primaryText,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Settings,
+                                                    contentDescription = null,
+                                                    tint = palette.secondaryText
+                                                )
+                                            },
+                                            onClick = {
+                                                showVaultOverflowMenu = false
+                                                handleOpenSettings()
+                                            }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            if (showUnlockedVaultContent) {
+            if (showUnlockedVaultContent && !isSelectionMode) {
                 val fabInteractionSource = remember { MutableInteractionSource() }
                 val isPressed by fabInteractionSource.collectIsPressedAsState()
                 val pressScale by animateFloatAsState(
@@ -742,6 +898,48 @@ fun VaultScreen(
                     }
                 }
             }
+
+            AnimatedVisibility(
+                visible = showUnlockedVaultContent && isSelectionMode,
+                enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(tween(180)),
+                exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(tween(140)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 16.dp)
+            ) {
+                VaultBatchActionBar(
+                    selectedCount = selectedVaultIds.size,
+                    enabled = !isBatchOperationRunning && selectedVaultVideos.isNotEmpty(),
+                    onUnhideClick = {
+                        val targets = selectedVaultVideos
+                        if (targets.isNotEmpty() && !isBatchOperationRunning) {
+                            isBatchOperationRunning = true
+                            batchOperationLabel = "Unhiding"
+                            batchProgressCompleted = 0
+                            batchProgressTotal = targets.size
+                            onRestoreVideosBatch(
+                                targets,
+                                { completed, total ->
+                                    batchProgressCompleted = completed
+                                    batchProgressTotal = total
+                                },
+                                {
+                                    isBatchOperationRunning = false
+                                    batchProgressCompleted = 0
+                                    batchProgressTotal = 0
+                                    selectedVaultIds = emptySet()
+                                }
+                            )
+                        }
+                    },
+                    onDeleteClick = {
+                        if (selectedVaultVideos.isNotEmpty() && !isBatchOperationRunning) {
+                            showBatchDeleteConfirmDialog = true
+                        }
+                    }
+                )
+            }
         }
 
         if (isUnlocked && showImportPickerSheet) {
@@ -761,25 +959,39 @@ fun VaultScreen(
             )
         }
 
-        pendingUnhideVideo?.let { targetVideo ->
-            VaultUnhideConfirmDialog(
-                video = targetVideo,
-                onDismiss = { pendingUnhideVideo = null },
-                onConfirmUnhide = {
-                    pendingUnhideVideo = null
-                    onRestoreToGallery(targetVideo)
+        if (showBatchDeleteConfirmDialog && selectedVaultVideos.isNotEmpty()) {
+            val targets = selectedVaultVideos
+            VaultBatchDeleteConfirmDialog(
+                count = targets.size,
+                onDismiss = { showBatchDeleteConfirmDialog = false },
+                onConfirmDelete = {
+                    showBatchDeleteConfirmDialog = false
+                    isBatchOperationRunning = true
+                    batchOperationLabel = "Deleting"
+                    batchProgressCompleted = 0
+                    batchProgressTotal = targets.size
+                    onDeleteVideosBatch(
+                        targets,
+                        { completed, total ->
+                            batchProgressCompleted = completed
+                            batchProgressTotal = total
+                        },
+                        {
+                            isBatchOperationRunning = false
+                            batchProgressCompleted = 0
+                            batchProgressTotal = 0
+                            selectedVaultIds = emptySet()
+                        }
+                    )
                 }
             )
         }
 
-        pendingDeleteVideo?.let { targetVideo ->
-            VaultDeleteConfirmDialog(
-                video = targetVideo,
-                onDismiss = { pendingDeleteVideo = null },
-                onConfirmDelete = {
-                    pendingDeleteVideo = null
-                    onDeletePermanently(targetVideo)
-                }
+        if (isBatchOperationRunning && batchProgressTotal > 1) {
+            VaultBatchProgressDialog(
+                actionLabel = batchOperationLabel,
+                completed = batchProgressCompleted,
+                total = batchProgressTotal
             )
         }
     }
@@ -1459,18 +1671,26 @@ private fun LiquidGlassKeypadButton(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+private fun vaultSelectionKey(video: VideoItem): String {
+    return video.vaultFilePath?.takeIf { it.isNotBlank() }
+        ?: video.uri.path?.takeIf { it.isNotBlank() }
+        ?: video.id.toString()
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun VaultVideoGlassCard(
     video: VideoItem,
     imageLoader: coil.ImageLoader,
-    onPlay: () -> Unit,
-    onRequestUnhide: () -> Unit,
-    onRequestDelete: () -> Unit
+    isSelectionMode: Boolean,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
 ) {
     val context = LocalContext.current
     val palette = LocalExtendedPalette.current
     val isDark = palette.isDark
+    val primary = MaterialTheme.colorScheme.primary
 
     val originalFileName = remember(video.relativePath, video.displayName) {
         val fromOrigPath = File(video.relativePath).name
@@ -1481,17 +1701,22 @@ private fun VaultVideoGlassCard(
         }
     }
 
-    val originalFolderBadge = remember(video.relativePath, video.folderName) {
-        File(video.relativePath).parentFile?.name?.takeIf { it.isNotBlank() }
-            ?: video.folderName.ifBlank { "Movies" }
-    }
-
     val cardShape = RoundedCornerShape(20.dp)
-    val cardBg = if (isDark) {
+    val baseCardBg = if (isDark) {
         Color(0xFF141824).copy(alpha = 0.74f)
     } else {
         Color.White.copy(alpha = 0.76f)
     }
+    val selectedCardBg = if (isDark) {
+        primary.copy(alpha = 0.22f)
+    } else {
+        primary.copy(alpha = 0.12f)
+    }
+    val cardBg by animateColorAsState(
+        targetValue = if (isSelected) selectedCardBg else baseCardBg,
+        animationSpec = tween(durationMillis = 160),
+        label = "vault_card_bg"
+    )
     val cardGloss = if (isDark) {
         Brush.verticalGradient(
             0.0f to Color.White.copy(alpha = 0.08f),
@@ -1505,7 +1730,14 @@ private fun VaultVideoGlassCard(
             1.0f to Color(0xFFE0ECFF).copy(alpha = 0.16f)
         )
     }
-    val cardBorder = if (isDark) {
+    val cardBorder = if (isSelected) {
+        Brush.verticalGradient(
+            listOf(
+                primary.copy(alpha = 0.85f),
+                primary.copy(alpha = 0.55f)
+            )
+        )
+    } else if (isDark) {
         Brush.verticalGradient(
             listOf(
                 Color.White.copy(alpha = 0.22f),
@@ -1521,74 +1753,75 @@ private fun VaultVideoGlassCard(
         )
     }
 
-    Column(
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp)
             .clip(cardShape)
             .background(cardBg)
             .background(cardGloss)
-            .border(1.dp, cardBorder, cardShape)
-            .clickable(onClick = onPlay)
+            .border(if (isSelected) 1.5.dp else 1.dp, cardBorder, cardShape)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
             .padding(12.dp)
             .testTag("vault_video_item_${video.id}")
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
+        Box(
+            modifier = Modifier
+                .width(124.dp)
+                .height(74.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(palette.neutralChipBg)
         ) {
-            Box(
-                modifier = Modifier
-                    .width(128.dp)
-                    .height(78.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(palette.neutralChipBg)
-            ) {
-                val isolatedThumbModel = remember(video.id, video.vaultThumbnailPath, video.vaultFilePath) {
-                    val thumbFile = video.vaultThumbnailPath?.let { File(it) }
-                    if (thumbFile != null && thumbFile.exists() && thumbFile.length() > 0L) {
-                        thumbFile
+            val isolatedThumbModel = remember(video.id, video.vaultThumbnailPath, video.vaultFilePath) {
+                val thumbFile = video.vaultThumbnailPath?.let { File(it) }
+                if (thumbFile != null && thumbFile.exists() && thumbFile.length() > 0L) {
+                    thumbFile
+                } else {
+                    val hexId = video.vaultFilePath?.let { File(it).nameWithoutExtension }
+                    val fallbackThumb = hexId?.let { File(context.filesDir, "vault_thumbs/vault_thumb_$it.jpg") }
+                    if (fallbackThumb != null && fallbackThumb.exists() && fallbackThumb.length() > 0L) {
+                        fallbackThumb
                     } else {
-                        val hexId = video.vaultFilePath?.let { File(it).nameWithoutExtension }
-                        val fallbackThumb = hexId?.let { File(context.filesDir, "vault_thumbs/vault_thumb_$it.jpg") }
-                        if (fallbackThumb != null && fallbackThumb.exists() && fallbackThumb.length() > 0L) {
-                            fallbackThumb
-                        } else {
-                            video.vaultFilePath?.let { File(it) } ?: video.uri
-                        }
+                        video.vaultFilePath?.let { File(it) } ?: video.uri
                     }
                 }
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(isolatedThumbModel)
-                        .diskCachePolicy(CachePolicy.DISABLED)
-                        .videoFrameMillis(1000L)
-                        .build(),
-                    imageLoader = imageLoader,
-                    contentDescription = originalFileName,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
+            }
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(isolatedThumbModel)
+                    .diskCachePolicy(CachePolicy.DISABLED)
+                    .videoFrameMillis(1000L)
+                    .build(),
+                imageLoader = imageLoader,
+                contentDescription = originalFileName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
 
-                // Subtle bottom gradient scrim for duration badge contrast
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(30.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f))
-                            )
+            // Subtle bottom gradient scrim for duration badge contrast
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(28.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f))
                         )
-                )
+                    )
+            )
 
-                // Subtle centered frosted play indicator
+            if (!isSelectionMode) {
+                // Subtle centered frosted play indicator when browsing normally
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .size(30.dp)
+                        .size(28.dp)
                         .clip(CircleShape)
                         .background(Color.Black.copy(alpha = 0.42f))
                         .border(0.8.dp, Color.White.copy(alpha = 0.50f), CircleShape)
@@ -1597,240 +1830,208 @@ private fun VaultVideoGlassCard(
                         imageVector = Icons.Filled.PlayArrow,
                         contentDescription = null,
                         tint = Color.White,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(6.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(palette.periwinkleBadgeBg.copy(alpha = 0.92f))
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                ) {
-                    Text(
-                        text = "VAULT",
-                        color = palette.periwinkleBadgeText,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(6.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Color.Black.copy(alpha = 0.78f))
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                ) {
-                    Text(
-                        text = video.formattedDuration,
-                        color = Color.White,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
+                        modifier = Modifier.size(16.dp)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.width(12.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.78f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
                 Text(
-                    text = originalFileName,
-                    fontSize = 14.sp,
-                    lineHeight = 18.sp,
+                    text = video.formattedDuration,
+                    color = Color.White,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = palette.primaryText,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
                 )
-                Spacer(modifier = Modifier.height(6.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(palette.periwinkleBadgeBg)
-                            .padding(horizontal = 7.dp, vertical = 3.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Folder,
-                            contentDescription = null,
-                            tint = palette.periwinkleBadgeText,
-                            modifier = Modifier.size(11.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = originalFolderBadge,
-                            color = palette.periwinkleBadgeText,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                    MetadataChip(text = video.formattedSize)
-                }
-                if (video.relativePath.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = video.relativePath,
-                        fontSize = 11.sp,
-                        color = palette.secondaryText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+            }
+        }
+
+        Spacer(modifier = Modifier.width(12.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = originalFileName,
+                fontSize = 14.5.sp,
+                lineHeight = 19.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.primaryText,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "${video.formattedDuration} • ${video.formattedSize}",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = palette.secondaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum")
+            )
+        }
+
+        AnimatedVisibility(
+            visible = isSelectionMode,
+            enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.75f, animationSpec = tween(150)),
+            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.75f, animationSpec = tween(120))
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .padding(start = 10.dp)
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(if (isSelected) primary else Color.Transparent)
+                    .border(
+                        width = if (isSelected) 0.dp else 1.8.dp,
+                        color = if (isSelected) Color.Transparent else palette.secondaryText.copy(alpha = 0.55f),
+                        shape = CircleShape
+                    )
+                    .testTag("vault_select_checkbox_${video.id}")
+            ) {
+                if (isSelected) {
+                    Icon(
+                        imageVector = Icons.Filled.Check,
+                        contentDescription = "Selected",
+                        tint = Color.White,
+                        modifier = Modifier.size(15.dp)
                     )
                 }
             }
         }
+    }
+}
 
-        Spacer(modifier = Modifier.height(10.dp))
+@Composable
+private fun VaultBatchActionBar(
+    selectedCount: Int,
+    enabled: Boolean,
+    onUnhideClick: () -> Unit,
+    onDeleteClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalExtendedPalette.current
+    val isDark = palette.isDark
+    val barShape = RoundedCornerShape(24.dp)
+    val glassBaseBg = if (isDark) {
+        Color(0xFF1A2236).copy(alpha = 0.88f)
+    } else {
+        Color.White.copy(alpha = 0.90f)
+    }
+    val borderBrush = if (isDark) {
+        Brush.verticalGradient(
+            listOf(Color.White.copy(alpha = 0.24f), Color(0xFF60A5FA).copy(alpha = 0.16f))
+        )
+    } else {
+        Brush.verticalGradient(
+            listOf(Color.White.copy(alpha = 0.96f), Color(0xFFD2E0FF).copy(alpha = 0.75f))
+        )
+    }
 
+    FrostedGlassSurface(
+        shape = barShape,
+        blurRadius = 26.dp,
+        border = BorderStroke(1.dp, borderBrush),
+        glassProgressOverride = 1f,
+        baseBackgroundColor = glassBaseBg,
+        modifier = modifier
+            .widthIn(max = 460.dp)
+            .fillMaxWidth()
+            .crystalOuterShadow(
+                shape = barShape,
+                isDark = isDark,
+                elevation = 16.dp
+            )
+            .testTag("vault_batch_action_bar")
+    ) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             Button(
-                onClick = onRequestUnhide,
+                onClick = onUnhideClick,
+                enabled = enabled && selectedCount > 0,
+                shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = palette.periwinkleBadgeBg,
                     contentColor = palette.periwinkleBadgeText
                 ),
                 elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp, pressedElevation = 0.dp),
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 modifier = Modifier
                     .weight(1f)
-                    .height(42.dp)
-                    .testTag("restore_vault_video_${video.id}")
+                    .height(48.dp)
+                    .testTag("vault_batch_unhide_button")
             ) {
                 Icon(
                     imageVector = Icons.Filled.Restore,
                     contentDescription = null,
-                    modifier = Modifier.size(17.dp)
+                    modifier = Modifier.size(18.dp)
                 )
-                Spacer(modifier = Modifier.width(7.dp))
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Unhide to $originalFolderBadge",
-                    fontSize = 13.sp,
+                    text = "Unhide",
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    maxLines = 1
                 )
             }
 
-            IconButton(
-                onClick = onRequestDelete,
+            Button(
+                onClick = onDeleteClick,
+                enabled = enabled && selectedCount > 0,
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = DangerRed.copy(alpha = if (isDark) 0.22f else 0.12f),
+                    contentColor = DangerRed
+                ),
+                elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp, pressedElevation = 0.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 modifier = Modifier
-                    .size(42.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(DangerRed.copy(alpha = if (isDark) 0.18f else 0.12f))
-                    .testTag("delete_vault_video_${video.id}")
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("vault_batch_delete_button")
             ) {
                 Icon(
                     imageVector = Icons.Filled.DeleteOutline,
-                    contentDescription = "Delete Permanently",
-                    tint = DangerRed,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun VaultUnhideConfirmDialog(
-    video: VideoItem,
-    onDismiss: () -> Unit,
-    onConfirmUnhide: () -> Unit
-) {
-    val palette = LocalExtendedPalette.current
-    val isDark = palette.isDark
-    val folderName = remember(video.relativePath, video.folderName) {
-        File(video.relativePath).parentFile?.name?.takeIf { it.isNotBlank() }
-            ?: video.folderName.ifBlank { "Movies" }
-    }
-    val auraBlue = if (isDark) Color(0xFF3B82F6) else Color(0xFF2563EB)
-
-    VaultLiquidGlassDialogContainer(
-        onDismiss = onDismiss,
-        testTag = "vault_unhide_confirm_dialog"
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(42.dp)
-                    .clip(CircleShape)
-                    .background(auraBlue.copy(alpha = if (isDark) 0.22f else 0.12f))
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Restore,
                     contentDescription = null,
-                    tint = if (isDark) Color(0xFF93C5FD) else auraBlue,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(18.dp)
                 )
-            }
-            Spacer(modifier = Modifier.width(12.dp))
-            Text(
-                text = "Unhide Video?",
-                color = palette.primaryText,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold
-            )
-        }
-        Spacer(modifier = Modifier.height(12.dp))
-        Text(
-            text = "Restore \"${video.displayName}\" back to $folderName? It will move out of your Private Vault and reappear in your public library and gallery.",
-            color = palette.secondaryText,
-            fontSize = 13.5.sp,
-            lineHeight = 19.sp
-        )
-        Spacer(modifier = Modifier.height(18.dp))
-        Row(
-            horizontalArrangement = Arrangement.End,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.testTag("vault_cancel_unhide_button")
-            ) {
-                Text("Cancel", color = palette.secondaryText, fontWeight = FontWeight.Medium)
-            }
-            Spacer(modifier = Modifier.width(8.dp))
-            Button(
-                onClick = onConfirmUnhide,
-                shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = auraBlue,
-                    contentColor = Color.White
-                ),
-                elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp, pressedElevation = 0.dp),
-                modifier = Modifier.testTag("vault_confirm_unhide_button")
-            ) {
-                Text("Unhide", fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Delete",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
             }
         }
     }
 }
 
 @Composable
-private fun VaultDeleteConfirmDialog(
-    video: VideoItem,
+private fun VaultBatchDeleteConfirmDialog(
+    count: Int,
     onDismiss: () -> Unit,
     onConfirmDelete: () -> Unit
 ) {
     val palette = LocalExtendedPalette.current
     val isDark = palette.isDark
+    val noun = if (count == 1) "video" else "videos"
 
     VaultLiquidGlassDialogContainer(
         onDismiss = onDismiss,
-        testTag = "vault_delete_confirm_dialog"
+        testTag = "vault_batch_delete_confirm_dialog"
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -1849,15 +2050,16 @@ private fun VaultDeleteConfirmDialog(
             }
             Spacer(modifier = Modifier.width(12.dp))
             Text(
-                text = "Delete Permanently?",
+                text = "Delete $count selected $noun permanently?",
                 color = DangerRed,
-                fontSize = 18.sp,
+                fontSize = 17.5.sp,
+                lineHeight = 22.sp,
                 fontWeight = FontWeight.Bold
             )
         }
         Spacer(modifier = Modifier.height(12.dp))
         Text(
-            text = "Permanently erase \"${video.displayName}\" from your Private Vault? This action removes the video file and cannot be undone.",
+            text = "This permanently removes the selected $noun from your Private Vault and cannot be undone.",
             color = palette.secondaryText,
             fontSize = 13.5.sp,
             lineHeight = 19.sp
@@ -1887,6 +2089,58 @@ private fun VaultDeleteConfirmDialog(
                 Text("Delete", fontWeight = FontWeight.Bold)
             }
         }
+    }
+}
+
+@Composable
+private fun VaultBatchProgressDialog(
+    actionLabel: String,
+    completed: Int,
+    total: Int
+) {
+    val palette = LocalExtendedPalette.current
+    val progress = if (total > 0) (completed.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+
+    VaultLiquidGlassDialogContainer(
+        onDismiss = {},
+        testTag = "vault_batch_progress_dialog"
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(28.dp),
+                strokeWidth = 3.dp,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "$actionLabel videos...",
+                    color = palette.primaryText,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "$completed of $total completed",
+                    color = palette.secondaryText,
+                    fontSize = 13.sp,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum")
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        LinearProgressIndicator(
+            progress = { progress },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(CircleShape),
+            color = MaterialTheme.colorScheme.primary,
+            trackColor = palette.neutralChipBg
+        )
     }
 }
 

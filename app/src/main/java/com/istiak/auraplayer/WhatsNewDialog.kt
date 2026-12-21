@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 
 /**
@@ -259,14 +260,16 @@ fun WhatsNewDialog(
                                             .fillMaxWidth()
                                             .testTag("whats_new_category_${section.category.name.lowercase()}")
                                     ) {
-                                        Text(
-                                            text = section.category.label,
-                                            color = categoryAccent,
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            letterSpacing = 0.4.sp,
-                                            maxLines = 1
-                                        )
+                                        if (section.category.label.isNotEmpty()) {
+                                            Text(
+                                                text = section.category.label,
+                                                color = categoryAccent,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                letterSpacing = 0.4.sp,
+                                                maxLines = 1
+                                            )
+                                        }
                                         section.items.forEach { bullet ->
                                             DynamicChangelogBulletRow(
                                                 bullet = bullet,
@@ -297,6 +300,7 @@ fun WhatsNewDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 50.dp)
+                            .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.03f)
                             .testTag("whats_new_dismiss_button")
                     ) {
                         Text(
@@ -332,6 +336,7 @@ internal fun releaseCategoryAccentColor(
         ReleaseChangeCategory.NEW -> if (isCritical) Color(0xFFEF4444) else colorScheme.primary
         ReleaseChangeCategory.IMPROVED -> colorScheme.tertiary
         ReleaseChangeCategory.FIXED -> if (isDark) Color(0xFF4ADE80) else Color(0xFF15803D)
+        ReleaseChangeCategory.GENERAL -> colorScheme.primary
     }
 }
 

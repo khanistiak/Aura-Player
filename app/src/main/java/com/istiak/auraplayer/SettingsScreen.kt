@@ -66,6 +66,7 @@ import com.istiak.auraplayer.ui.components.PremiumSettingSwitch as ComponentPrem
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
 import com.istiak.auraplayer.ui.components.recordFrostedBackdrop
 import com.istiak.auraplayer.ui.components.rememberScrollAwareGlassLayout
+import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 import kotlinx.coroutines.launch
 
@@ -417,6 +418,7 @@ private fun SettingsCategoryRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 58.dp)
+            .tvFocusHighlight(shape = RoundedCornerShape(14.dp), scaleOnFocus = 1.02f)
             .clickable(enabled = !isLoading, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp)
             .testTag(testTag)

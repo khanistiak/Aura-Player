@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.sp
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import com.istiak.auraplayer.ui.theme.CoralBadgeDark
 import com.istiak.auraplayer.ui.theme.FolderBadgeCoral
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
@@ -135,6 +136,7 @@ fun DirectoryVideoRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
             .fillMaxWidth()
+            .tvFocusHighlight(shape = RoundedCornerShape(14.dp), scaleOnFocus = 1.02f)
             .background(rowBg)
             .combinedClickable(
                 onClick = onPlay,
@@ -178,7 +180,8 @@ fun DirectoryVideoRow(
                         video.isVaultItem,
                         video.width,
                         video.height,
-                        video.rotationDegrees
+                        video.rotationDegrees,
+                        video.sizeBytes
                     ) {
                         VideoThumbnailKey(
                             uri = video.uri,
@@ -188,16 +191,18 @@ fun DirectoryVideoRow(
                             isVaultItem = video.isVaultItem,
                             width = video.width,
                             height = video.height,
-                            orientationDegrees = video.rotationDegrees
+                            orientationDegrees = video.rotationDegrees,
+                            videoId = video.id,
+                            fileSizeBytes = video.sizeBytes
                         )
                     }
                     val imageRequest = remember(context, thumbnailKey) {
                         ImageRequest.Builder(context)
                             .data(thumbnailKey)
-                            .size(256, 148)
+                            .size(400, 225)
                             .memoryCacheKey(thumbnailKey.stableDiskKey)
                             .diskCacheKey(thumbnailKey.stableDiskKey)
-                            .crossfade(false)
+                            .crossfade(200)
                             .build()
                     }
                     AsyncImage(
@@ -396,6 +401,7 @@ fun DirectoryVideoGridCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .tvFocusHighlight(shape = RoundedCornerShape(14.dp), scaleOnFocus = 1.04f)
             .clip(RoundedCornerShape(14.dp))
             .background(cardBg)
             .combinedClickable(
@@ -441,7 +447,8 @@ fun DirectoryVideoGridCard(
                         video.isVaultItem,
                         video.width,
                         video.height,
-                        video.rotationDegrees
+                        video.rotationDegrees,
+                        video.sizeBytes
                     ) {
                         VideoThumbnailKey(
                             uri = video.uri,
@@ -451,16 +458,18 @@ fun DirectoryVideoGridCard(
                             isVaultItem = video.isVaultItem,
                             width = video.width,
                             height = video.height,
-                            orientationDegrees = video.rotationDegrees
+                            orientationDegrees = video.rotationDegrees,
+                            videoId = video.id,
+                            fileSizeBytes = video.sizeBytes
                         )
                     }
                     val imageRequest = remember(context, thumbnailKey) {
                         ImageRequest.Builder(context)
                             .data(thumbnailKey)
-                            .size(256, 148)
+                            .size(400, 225)
                             .memoryCacheKey(thumbnailKey.stableDiskKey)
                             .diskCacheKey(thumbnailKey.stableDiskKey)
-                            .crossfade(false)
+                            .crossfade(200)
                             .build()
                     }
                     AsyncImage(

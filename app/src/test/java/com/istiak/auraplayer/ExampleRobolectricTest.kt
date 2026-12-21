@@ -837,17 +837,17 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `thumbnail cache manager preserves portrait and landscape aspect ratios and uses v2 cache key`() {
+    fun `thumbnail cache manager preserves portrait and landscape aspect ratios and uses v3 cache key`() {
         assertEquals(
-            540 to 960,
+            225 to 400,
             ThumbnailCacheManager.computeTargetDimensions(1080, 1920, 0)
         )
         assertEquals(
-            540 to 960,
+            225 to 400,
             ThumbnailCacheManager.computeTargetDimensions(1920, 1080, 90)
         )
         assertEquals(
-            640 to 360,
+            400 to 225,
             ThumbnailCacheManager.computeTargetDimensions(3840, 2160, 0)
         )
         val key = VideoThumbnailKey(
@@ -856,9 +856,12 @@ class ExampleRobolectricTest {
             durationMs = 15_000L,
             dateModifiedSec = 1700000000L,
             width = 1080,
-            height = 1920
+            height = 1920,
+            videoId = 42L,
+            fileSizeBytes = 2_147_483_648L
         )
-        assertTrue(key.stableDiskKey.endsWith("_v2"))
+        assertTrue(key.stableDiskKey.startsWith("42_"))
+        assertTrue(key.stableDiskKey.contains("_2147483648_1700000000_v3"))
     }
 
     @Test

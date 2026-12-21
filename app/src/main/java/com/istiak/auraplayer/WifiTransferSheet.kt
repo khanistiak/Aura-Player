@@ -80,6 +80,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 import kotlinx.coroutines.delay
 
@@ -250,6 +251,7 @@ fun WifiTransferSheet(
                         },
                         modifier = Modifier
                             .size(40.dp)
+                            .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                             .clip(CircleShape)
                             .background(onSurface.copy(alpha = if (isDark) 0.08f else 0.06f))
                             .testTag("wifi_transfer_close_button")
@@ -319,6 +321,7 @@ fun WifiTransferSheet(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(min = 48.dp)
+                                            .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.03f)
                                             .testTag("wifi_transfer_start_button")
                                     ) {
                                         Icon(
@@ -402,7 +405,9 @@ fun WifiTransferSheet(
                                             contentColor = MaterialTheme.colorScheme.onPrimary
                                         ),
                                         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
-                                        modifier = Modifier.testTag("wifi_transfer_retry_button")
+                                        modifier = Modifier
+                                            .tvFocusHighlight(shape = RoundedCornerShape(999.dp), scaleOnFocus = 1.04f)
+                                            .testTag("wifi_transfer_retry_button")
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.Refresh,
@@ -434,7 +439,8 @@ fun WifiTransferSheet(
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = primary,
                                             contentColor = MaterialTheme.colorScheme.onPrimary
-                                        )
+                                        ),
+                                        modifier = Modifier.tvFocusHighlight(shape = RoundedCornerShape(999.dp), scaleOnFocus = 1.04f)
                                     ) {
                                         Text("Retry", fontWeight = FontWeight.SemiBold)
                                     }
@@ -532,6 +538,7 @@ fun WifiTransferSheet(
                                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                             modifier = Modifier
                                                 .height(36.dp)
+                                                .tvFocusHighlight(shape = RoundedCornerShape(999.dp), scaleOnFocus = 1.05f, glowElevation = 0.dp)
                                                 .testTag("wifi_transfer_copy_button")
                                         ) {
                                             Icon(
@@ -570,6 +577,7 @@ fun WifiTransferSheet(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(min = 48.dp)
+                                            .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.03f)
                                             .testTag("wifi_transfer_stop_button")
                                     ) {
                                         Icon(
@@ -843,6 +851,7 @@ private fun ReceivedTransferRow(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             modifier = Modifier
                 .height(34.dp)
+                .tvFocusHighlight(shape = RoundedCornerShape(999.dp), scaleOnFocus = 1.05f, glowElevation = 0.dp)
                 .testTag("wifi_transfer_play_button_${item.id}")
         ) {
             Icon(

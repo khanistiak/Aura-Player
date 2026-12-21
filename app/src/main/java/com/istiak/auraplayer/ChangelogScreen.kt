@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
 import com.istiak.auraplayer.ui.components.recordFrostedBackdrop
 import com.istiak.auraplayer.ui.components.rememberScrollAwareGlassLayout
+import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 
 /**
@@ -180,6 +181,7 @@ fun ChangelogScreen(
                     onClick = onBack,
                     modifier = Modifier
                         .size(48.dp)
+                        .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f, glowElevation = 0.dp)
                         .testTag("changelog_back_button")
                 ) {
                     Icon(
@@ -268,6 +270,7 @@ private fun ChangelogVersionCard(
 
     Column(
         modifier = modifier
+            .tvFocusHighlight(shape = cardShape, scaleOnFocus = 1.02f, addFocusable = true)
             .shadow(
                 elevation = if (entry.isCurrent) 8.dp else 4.dp,
                 shape = cardShape,
@@ -373,14 +376,16 @@ private fun ChangelogVersionCard(
                         verticalArrangement = Arrangement.spacedBy(7.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = section.category.label,
-                            color = categoryAccent,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.4.sp,
-                            maxLines = 1
-                        )
+                        if (section.category.label.isNotEmpty()) {
+                            Text(
+                                text = section.category.label,
+                                color = categoryAccent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.4.sp,
+                                maxLines = 1
+                            )
+                        }
                         section.items.forEach { bullet ->
                             DynamicChangelogBulletRow(
                                 bullet = bullet,

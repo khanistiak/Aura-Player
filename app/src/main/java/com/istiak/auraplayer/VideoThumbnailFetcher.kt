@@ -8,24 +8,33 @@ import android.media.MediaMetadataRetriever
 import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
 import android.provider.MediaStore
 import android.util.LruCache
 import android.util.Size
 import coil.ImageLoader
 import coil.decode.DataSource
+import coil.decode.VideoFrameDecoder
 import coil.fetch.DrawableResult
 import coil.fetch.FetchResult
 import coil.fetch.Fetcher
+import coil.memory.MemoryCache
 import coil.request.Options
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Cache-aware model for extracting video thumbnails reliably across large 4K/HEVC `.mkv` files,
- * portrait camera recordings, and non-indexed/custom folders.
+ * Cache-aware model for fast video thumbnail extraction across large 2GB+ 4K/60fps files,
+ * portrait recordings, and custom folders.
  */
 data class VideoThumbnailKey(
     val uri: Uri,
@@ -35,33 +44,57 @@ data class VideoThumbnailKey(
     val isVaultItem: Boolean = false,
     val width: Int = 0,
     val height: Int = 0,
-    val orientationDegrees: Int = 0
+    val orientationDegrees: Int = 0,
+    val videoId: Long = 0L,
+    val fileSizeBytes: Long = 0L
 ) {
     /**
-     * Bumped to `_v2` so legacy low-res (`320x180`) cached thumbnails are automatically
-     * replaced by crisp aspect-preserving frames.
+     * Stable cache key combining video ID / path + file size + last-modified timestamp
+     * so unchanged videos load instantaneously across app launches.
      */
     val stableDiskKey: String
         get() {
-            val base = filePath?.takeIf { it.isNotBlank() } ?: uri.toString()
-            return "${base}_${dateModifiedSec}_v2"
+            val identity = filePath?.takeIf { it.isNotBlank() } ?: uri.toString()
+            val idPart = if (videoId > 0L) "${videoId}_" else ""
+            return "${idPart}${identity}_${fileSizeBytes}_${dateModifiedSec}_v3"
         }
 }
 
+data class ThumbnailFetchOutput(
+    val bitmap: Bitmap,
+    val dataSource: DataSource
+)
+
 /**
- * Two-tier (Memory `LruCache` + Disk `cacheDir/video_thumbs`) video thumbnail cache and
- * multi-stage keyframe extractor optimized for large 4K/HEVC/MKV and portrait 1080x1920 files.
+ * Two-tier (Memory `LruCache` + persistent WebP/JPEG disk cache in `cacheDir/thumbnails`)
+ * video thumbnail extractor optimized for large 2GB+ / 4K / 60fps files:
+ * - Primary (API 29+): `ContentResolver.loadThumbnail(uri, Size(400, 225), cancellationSignal)`
+ * - Fallback: `MediaMetadataRetriever.getScaledFrameAtTime(..., OPTION_CLOSEST_SYNC, w, h)`
+ *   capped at `maxWidth = 400px`.
+ * - Bounded 3-thread extraction pool prevents I/O thrashing during fast scrolling, with
+ *   lifecycle-aware cancellation via `CancellationSignal`.
  */
 object ThumbnailCacheManager {
-    internal const val LANDSCAPE_TARGET_WIDTH = 640
-    internal const val LANDSCAPE_TARGET_HEIGHT = 360
-    internal const val PORTRAIT_TARGET_WIDTH = 540
-    internal const val PORTRAIT_TARGET_HEIGHT = 960
-    internal const val FALLBACK_MAX_DIMENSION = 640
-    private const val MAX_BITMAP_LONG_EDGE = 960
-    private const val MIN_BITMAP_SHORT_EDGE = 540
-    private const val DISK_CACHE_DIR = "video_thumbs"
+    internal const val LANDSCAPE_TARGET_WIDTH = 400
+    internal const val LANDSCAPE_TARGET_HEIGHT = 225
+    internal const val PORTRAIT_TARGET_WIDTH = 225
+    internal const val PORTRAIT_TARGET_HEIGHT = 400
+    internal const val MAX_THUMBNAIL_WIDTH = 400
+    private const val DISK_CACHE_DIR = "thumbnails"
     private const val DEFAULT_SEEK_US = 3_000_000L
+    private const val EXTRACTION_POOL_SIZE = 3
+    private const val WEBP_QUALITY = 82
+
+    private val threadCounter = AtomicInteger(1)
+    private val extractionDispatcher = Executors.newFixedThreadPool(EXTRACTION_POOL_SIZE) { runnable ->
+        Thread(runnable, "aura-thumb-worker-${threadCounter.getAndIncrement()}").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }.asCoroutineDispatcher()
+
+    @Volatile
+    private var sharedImageLoader: ImageLoader? = null
 
     private val memoryCache: LruCache<String, Bitmap> by lazy {
         val maxKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
@@ -73,8 +106,34 @@ object ThumbnailCacheManager {
         }
     }
 
+    private val diskDecodeOptions: BitmapFactory.Options
+        get() = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+
+    fun getSharedImageLoader(context: Context): ImageLoader {
+        val appContext = context.applicationContext
+        return sharedImageLoader ?: synchronized(this) {
+            sharedImageLoader ?: ImageLoader.Builder(appContext)
+                .components {
+                    add(VideoThumbnailFetcher.Factory(appContext))
+                    add(VideoFrameDecoder.Factory())
+                }
+                .memoryCache {
+                    MemoryCache.Builder(appContext)
+                        .maxSizePercent(0.20)
+                        .build()
+                }
+                .allowRgb565(true)
+                .crossfade(200)
+                .build()
+                .also { sharedImageLoader = it }
+        }
+    }
+
     fun clearMemoryCache() {
         memoryCache.evictAll()
+        sharedImageLoader?.memoryCache?.clear()
     }
 
     fun getDiskCacheDir(context: Context): File {
@@ -84,9 +143,8 @@ object ThumbnailCacheManager {
     }
 
     /**
-     * Computes aspect-preserving target extraction dimensions with a minimum of `540px`
-     * on the shorter side (`540 × 960` for portrait videos, `640 × 360` for landscape videos,
-     * or `640 × 640` when dimensions are unknown).
+     * Computes aspect-preserving target extraction dimensions capped at `maxWidth = 400px`
+     * (`400 × 225` for landscape/unknown videos, proportional with width `<= 400px` for portrait).
      */
     fun computeTargetDimensions(
         rawWidth: Int,
@@ -99,12 +157,20 @@ object ThumbnailCacheManager {
         val visualHeight = if (swapAxes) rawWidth else rawHeight
 
         if (visualWidth <= 0 || visualHeight <= 0) {
-            return FALLBACK_MAX_DIMENSION to FALLBACK_MAX_DIMENSION
+            return LANDSCAPE_TARGET_WIDTH to LANDSCAPE_TARGET_HEIGHT
         }
         return if (visualHeight > visualWidth) {
-            PORTRAIT_TARGET_WIDTH to PORTRAIT_TARGET_HEIGHT
+            val scaledW = PORTRAIT_TARGET_WIDTH
+            val scaledH = ((visualHeight.toFloat() / visualWidth.toFloat()) * scaledW)
+                .toInt()
+                .coerceIn(PORTRAIT_TARGET_WIDTH, PORTRAIT_TARGET_HEIGHT)
+            scaledW to scaledH
         } else {
-            LANDSCAPE_TARGET_WIDTH to LANDSCAPE_TARGET_HEIGHT
+            val scaledW = minOf(visualWidth, MAX_THUMBNAIL_WIDTH)
+            val scaledH = ((visualHeight.toFloat() / visualWidth.toFloat()) * scaledW)
+                .toInt()
+                .coerceAtLeast(1)
+            scaledW to scaledH
         }
     }
 
@@ -115,49 +181,119 @@ object ThumbnailCacheManager {
     }
 
     private fun getDiskCacheFile(context: Context, cacheKey: String): File {
+        return File(getDiskCacheDir(context), "${hashKey(cacheKey)}.webp")
+    }
+
+    private fun getLegacyJpegDiskCacheFile(context: Context, cacheKey: String): File {
         return File(getDiskCacheDir(context), "${hashKey(cacheKey)}.jpg")
     }
 
     suspend fun getOrExtractThumbnail(
         context: Context,
         key: VideoThumbnailKey
-    ): Bitmap? = withContext(Dispatchers.IO) {
+    ): Bitmap? = getOrExtractThumbnailWithSource(context, key)?.bitmap
+
+    suspend fun getOrExtractThumbnailWithSource(
+        context: Context,
+        key: VideoThumbnailKey
+    ): ThumbnailFetchOutput? {
         val cacheKey = key.stableDiskKey
 
-        // Stage 0a: Fast memory LruCache hit
+        // Stage 0a: Instant in-memory LruCache hit (no thread hop)
         memoryCache.get(cacheKey)?.let { cached ->
-            if (!cached.isRecycled) return@withContext cached
-        }
-
-        // Stage 0b: Disk cache hit (skipped for vault items so private previews stay isolated)
-        val diskFile = if (!key.isVaultItem) getDiskCacheFile(context, cacheKey) else null
-        if (diskFile != null && diskFile.exists() && diskFile.length() > 0L) {
-            val decoded = runCatching { BitmapFactory.decodeFile(diskFile.absolutePath) }.getOrNull()
-            if (decoded != null && !decoded.isRecycled) {
-                memoryCache.put(cacheKey, decoded)
-                return@withContext decoded
+            if (!cached.isRecycled) {
+                return ThumbnailFetchOutput(cached, DataSource.MEMORY_CACHE)
             }
         }
 
-        // Stage 1: MediaMetadataRetriever nearest-keyframe aspect-aware scaled extraction
-        var extracted = extractViaMediaMetadataRetriever(context, key)
+        // Stage 0b: Persistent disk cache hit on Dispatchers.IO (skipped for private vault items)
+        val diskFile = if (!key.isVaultItem) getDiskCacheFile(context, cacheKey) else null
+        if (diskFile != null) {
+            val diskHit = withContext(Dispatchers.IO) {
+                val candidate = when {
+                    diskFile.exists() && diskFile.length() > 0L -> diskFile
+                    else -> getLegacyJpegDiskCacheFile(context, cacheKey)
+                        .takeIf { it.exists() && it.length() > 0L }
+                } ?: return@withContext null
 
-        // Stage 2: ThumbnailUtils / ContentResolver.loadThumbnail fallback at 640x640
-        if (extracted == null) {
-            extracted = extractViaPlatformThumbnailFallback(context, key)
+                val decoded = runCatching {
+                    BitmapFactory.decodeFile(candidate.absolutePath, diskDecodeOptions)
+                }.getOrNull()
+                if (decoded != null && !decoded.isRecycled) {
+                    memoryCache.put(cacheKey, decoded)
+                    decoded
+                } else {
+                    null
+                }
+            }
+            if (diskHit != null) {
+                return ThumbnailFetchOutput(diskHit, DataSource.DISK)
+            }
+        }
+
+        currentCoroutineContext().ensureActive()
+
+        // Heavy extraction runs on a bounded 3-thread pool with CancellationSignal wired to Job cancellation
+        val cancellationSignal = CancellationSignal()
+        val cancelRegistration = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { cancellationSignal.cancel() }
+            }
+        }
+
+        val extracted = try {
+            withContext(extractionDispatcher) {
+                currentCoroutineContext().ensureActive()
+
+                // Stage 1 (API 29+): Fast OS thumbnail loader with CancellationSignal
+                var frame = extractViaContentResolver(context, key, cancellationSignal)
+
+                // Stage 2: MediaMetadataRetriever scaled sync keyframe (max width 400px)
+                if (frame == null) {
+                    currentCoroutineContext().ensureActive()
+                    frame = extractViaMediaMetadataRetriever(context, key)
+                }
+
+                // Stage 3: ThumbnailUtils fallback for edge-case containers / pre-API 29
+                if (frame == null) {
+                    currentCoroutineContext().ensureActive()
+                    frame = extractViaLegacyThumbnailFallback(context, key, cancellationSignal)
+                }
+
+                frame
+            }
+        } finally {
+            cancelRegistration?.dispose()
         }
 
         if (extracted != null && !extracted.isRecycled) {
             memoryCache.put(cacheKey, extracted)
             if (diskFile != null) {
-                runCatching {
-                    FileOutputStream(diskFile).use { out ->
-                        extracted.compress(Bitmap.CompressFormat.JPEG, 90, out)
-                    }
+                withContext(Dispatchers.IO) {
+                    persistBitmapToDisk(diskFile, extracted)
                 }
             }
+            return ThumbnailFetchOutput(extracted, DataSource.DISK)
         }
-        extracted
+        return null
+    }
+
+    private fun extractViaContentResolver(
+        context: Context,
+        key: VideoThumbnailKey,
+        cancellationSignal: CancellationSignal
+    ): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        if (key.isVaultItem) return null
+        if (!key.uri.scheme.equals("content", ignoreCase = true)) return null
+        if (cancellationSignal.isCanceled) return null
+
+        val targetSize = Size(LANDSCAPE_TARGET_WIDTH, LANDSCAPE_TARGET_HEIGHT)
+        val loaded = runCatching {
+            context.contentResolver.loadThumbnail(key.uri, targetSize, cancellationSignal)
+        }.getOrNull() ?: return null
+
+        return scaleDownToMaxWidth(loaded)
     }
 
     private fun extractViaMediaMetadataRetriever(
@@ -187,17 +323,18 @@ object ThumbnailCacheManager {
                     ?: 0L
             }
 
-            val metaWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                ?.toIntOrNull()
-                ?.takeIf { it > 0 }
-                ?: key.width
-            val metaHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                ?.toIntOrNull()
-                ?.takeIf { it > 0 }
-                ?: key.height
-            val metaRotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-                ?.toIntOrNull()
-                ?: key.orientationDegrees
+            val metaWidth = key.width.takeIf { it > 0 }
+                ?: retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                    ?.toIntOrNull()
+                    ?: 0
+            val metaHeight = key.height.takeIf { it > 0 }
+                ?: retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                    ?.toIntOrNull()
+                    ?: 0
+            val metaRotation = key.orientationDegrees.takeIf { it != 0 }
+                ?: retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                    ?.toIntOrNull()
+                    ?: 0
 
             val (targetWidth, targetHeight) = computeTargetDimensions(
                 rawWidth = metaWidth,
@@ -205,7 +342,7 @@ object ThumbnailCacheManager {
                 rotationDegrees = metaRotation
             )
 
-            // 10% of duration in microseconds (or 3_000_000 us fallback)
+            // 10% of duration in microseconds (clamped to >= 1s), or 3s fallback
             val targetTimeUs = if (resolvedDurationMs > 0L) {
                 (resolvedDurationMs * 100L).coerceAtLeast(1_000_000L)
             } else {
@@ -236,78 +373,100 @@ object ThumbnailCacheManager {
                     targetHeight
                 )
             }.getOrNull()
-            if (scaled != null) return scaled
+            if (scaled != null) return scaleDownToMaxWidth(scaled)
         }
 
         val raw = runCatching {
             retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
         }.getOrNull() ?: return null
 
-        return scaleDownBitmapPreservingAspect(raw)
+        return scaleDownToMaxWidth(raw)
     }
 
     @Suppress("DEPRECATION")
-    private fun extractViaPlatformThumbnailFallback(
+    private fun extractViaLegacyThumbnailFallback(
         context: Context,
-        key: VideoThumbnailKey
+        key: VideoThumbnailKey,
+        cancellationSignal: CancellationSignal
     ): Bitmap? {
-        val localFile = key.filePath?.takeIf { it.isNotBlank() }?.let { File(it) }
-        val fallbackSize = Size(FALLBACK_MAX_DIMENSION, FALLBACK_MAX_DIMENSION)
+        if (cancellationSignal.isCanceled) return null
+        val localFile = key.filePath?.takeIf { it.isNotBlank() }?.let { File(it) } ?: return null
+        if (!localFile.exists()) return null
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            if (localFile != null && localFile.exists()) {
-                val fromFile = runCatching {
-                    ThumbnailUtils.createVideoThumbnail(
-                        localFile,
-                        fallbackSize,
-                        null
-                    )
-                }.getOrNull()
-                if (fromFile != null) return scaleDownBitmapPreservingAspect(fromFile)
-            }
-            if (!key.isVaultItem) {
-                val fromResolver = runCatching {
-                    context.contentResolver.loadThumbnail(
-                        key.uri,
-                        fallbackSize,
-                        null
-                    )
-                }.getOrNull()
-                if (fromResolver != null) return scaleDownBitmapPreservingAspect(fromResolver)
-            }
-        } else if (localFile != null && localFile.exists()) {
-            val legacyThumb = runCatching {
+        val fallbackBitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                ThumbnailUtils.createVideoThumbnail(
+                    localFile,
+                    Size(LANDSCAPE_TARGET_WIDTH, LANDSCAPE_TARGET_HEIGHT),
+                    cancellationSignal
+                )
+            }.getOrNull()
+        } else {
+            runCatching {
                 ThumbnailUtils.createVideoThumbnail(
                     localFile.absolutePath,
                     MediaStore.Images.Thumbnails.MINI_KIND
                 )
             }.getOrNull()
-            if (legacyThumb != null) return scaleDownBitmapPreservingAspect(legacyThumb)
-        }
-        return null
+        } ?: return null
+
+        return scaleDownToMaxWidth(fallbackBitmap)
     }
 
-    private fun scaleDownBitmapPreservingAspect(bitmap: Bitmap): Bitmap {
+    private fun scaleDownToMaxWidth(bitmap: Bitmap): Bitmap {
         val w = bitmap.width.coerceAtLeast(1)
         val h = bitmap.height.coerceAtLeast(1)
-        val shortEdge = minOf(w, h)
-        val longEdge = maxOf(w, h)
-        if (shortEdge <= MIN_BITMAP_SHORT_EDGE && longEdge <= MAX_BITMAP_LONG_EDGE) {
-            return bitmap
-        }
-        val ratio = maxOf(
-            MIN_BITMAP_SHORT_EDGE.toFloat() / shortEdge.toFloat(),
-            MAX_BITMAP_LONG_EDGE.toFloat() / longEdge.toFloat()
-        ).coerceAtMost(1f)
-        if (ratio >= 0.99f) return bitmap
+        if (w <= MAX_THUMBNAIL_WIDTH) return bitmap
 
-        val targetW = (w * ratio).toInt().coerceAtLeast(1)
+        val ratio = MAX_THUMBNAIL_WIDTH.toFloat() / w.toFloat()
+        val targetW = MAX_THUMBNAIL_WIDTH
         val targetH = (h * ratio).toInt().coerceAtLeast(1)
         val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
         if (scaled != bitmap) {
             bitmap.recycle()
         }
         return scaled
+    }
+
+    @Suppress("DEPRECATION")
+    private fun persistBitmapToDisk(targetFile: File, bitmap: Bitmap) {
+        val tempFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        val savedWebp = runCatching {
+            val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                Bitmap.CompressFormat.WEBP
+            }
+            FileOutputStream(tempFile).use { out ->
+                bitmap.compress(format, WEBP_QUALITY, out)
+            }
+        }.getOrDefault(false)
+
+        if (savedWebp && tempFile.exists() && tempFile.length() > 0L) {
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+            return
+        }
+
+        // Fallback to JPEG if WebP compression is unavailable
+        runCatching { tempFile.delete() }
+        val jpegTarget = File(targetFile.parentFile, "${targetFile.nameWithoutExtension}.jpg")
+        val jpegTemp = File(targetFile.parentFile, "${jpegTarget.name}.tmp")
+        val savedJpeg = runCatching {
+            FileOutputStream(jpegTemp).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            }
+        }.getOrDefault(false)
+        if (savedJpeg && jpegTemp.exists() && jpegTemp.length() > 0L) {
+            if (!jpegTemp.renameTo(jpegTarget)) {
+                jpegTemp.copyTo(jpegTarget, overwrite = true)
+                jpegTemp.delete()
+            }
+        } else {
+            runCatching { jpegTemp.delete() }
+        }
     }
 }
 
@@ -320,11 +479,12 @@ class VideoThumbnailFetcher(
 ) : Fetcher {
 
     override suspend fun fetch(): FetchResult? {
-        val bitmap = ThumbnailCacheManager.getOrExtractThumbnail(context, data) ?: return null
+        val result = ThumbnailCacheManager.getOrExtractThumbnailWithSource(context, data)
+            ?: return null
         return DrawableResult(
-            drawable = BitmapDrawable(context.resources, bitmap),
+            drawable = BitmapDrawable(context.resources, result.bitmap),
             isSampled = true,
-            dataSource = DataSource.DISK
+            dataSource = result.dataSource
         )
     }
 

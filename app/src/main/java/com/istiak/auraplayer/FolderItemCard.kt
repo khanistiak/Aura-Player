@@ -51,6 +51,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 
 @Composable
@@ -774,6 +775,7 @@ internal fun FrostedFolderCardShell(
 
     Box(
         modifier = modifier
+            .tvFocusHighlight(shape = cardShape, scaleOnFocus = 1.03f)
             .shadow(
                 elevation = 2.dp,
                 shape = cardShape,
