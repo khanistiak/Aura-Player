@@ -514,9 +514,11 @@ fun VideoPlayerScreen(
         mutableStateOf(activeDecoderMode != DecoderPriority.HW)
     }
     var preservedReloadPositionMs by remember { mutableLongStateOf(-1L) }
+    var preservedReloadPlayWhenReady by remember { mutableStateOf<Boolean?>(null) }
     var disableMatroskaCuesFallback by remember(currentVideo.id, currentVideo.uri) { mutableStateOf(false) }
     var hasAttemptedSeekSnapRecovery by remember(currentVideo.id, currentVideo.uri) { mutableStateOf(false) }
     var hasAttemptedSwDecoderRecovery by remember(currentVideo.id, currentVideo.uri) { mutableStateOf(false) }
+    var hasAttemptedErrorRePrepare by remember(currentVideo.id, currentVideo.uri) { mutableStateOf(false) }
     val isLargeOrMkvVideo = remember(currentVideo.sizeBytes, currentVideo.displayName) {
         currentVideo.sizeBytes >= 1_500_000_000L ||
             currentVideo.displayName.endsWith(".mkv", ignoreCase = true)
@@ -618,6 +620,7 @@ fun VideoPlayerScreen(
     LaunchedEffect(
         seekThumbnailProvider,
         currentVideo.uri,
+        currentVideo.vaultFilePath,
         currentVideo.filePath,
         currentVideo.width,
         currentVideo.height,
@@ -626,7 +629,7 @@ fun VideoPlayerScreen(
         seekThumbnailProvider.setVideoUri(
             videoUri = currentVideo.uri,
             initialIsPortrait = currentVideo.isPortraitVideo,
-            filePath = currentVideo.filePath
+            filePath = currentVideo.vaultFilePath?.takeIf { it.isNotBlank() } ?: currentVideo.filePath
         )
     }
     var hasScrubbedInSession by remember(currentVideo.uri) { mutableStateOf(false) }
@@ -1089,6 +1092,16 @@ fun VideoPlayerScreen(
     val latestCombinedRawChapters by rememberUpdatedState(combinedRawChapters)
     val latestOnSaveBrightnessPreference by rememberUpdatedState(onSaveBrightnessPreference)
     val latestIsLargeOrMkvVideo by rememberUpdatedState(isLargeOrMkvVideo)
+
+    fun capturePlaybackStateForReload(positionOverrideMs: Long? = null) {
+        val savedPositionMs = (positionOverrideMs
+            ?: pendingSeekPositionMs
+            ?: exoPlayer.currentPosition.takeIf { it > 0L }
+            ?: currentPositionMs)
+            .coerceAtLeast(0L)
+        preservedReloadPositionMs = savedPositionMs
+        preservedReloadPlayWhenReady = exoPlayer.playWhenReady
+    }
 
     fun performSeek(targetMs: Long, useExactSeek: Boolean = false) {
         val knownMaxDuration = maxOf(
@@ -1746,12 +1759,6 @@ fun VideoPlayerScreen(
             )
             .setSubtitleConfigurations(subs)
             .build()
-        exoPlayer.setMediaItem(mediaItem)
-        exoPlayer.setPlaybackSpeed(playbackSpeed)
-        exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
-        exoPlayer.repeatMode = if (loopSingleActive) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-        exoPlayer.volume = if (isMuted) 0f else 1f
-        exoPlayer.prepare()
 
         val fallbackInitialPos = if (currentVideo.id == initialVideo.id && currentVideo.uri == initialVideo.uri) {
             initialSavedPositionMs
@@ -1772,46 +1779,83 @@ fun VideoPlayerScreen(
             hasConsumedForceResume = true
         }
         durationMs = effectiveDuration
-        pendingSeekPositionMs = null
-        isSeekSettling = false
 
+        val reloadPos = if (preservedReloadPositionMs >= 0L) {
+            preservedReloadPositionMs.also { preservedReloadPositionMs = -1L }
+        } else {
+            null
+        }
+        val reloadPlayWhenReady = preservedReloadPlayWhenReady.also { preservedReloadPlayWhenReady = null }
+
+        val targetStartPosMs: Long
+        val targetPlayWhenReady: Boolean
         when {
-            preservedReloadPositionMs >= 0L -> {
-                val reloadPos = preservedReloadPositionMs.also { preservedReloadPositionMs = -1L }
+            reloadPos != null -> {
+                val clampedReload = reloadPos.coerceIn(0L, effectiveDuration)
                 pendingResumePromptMs = null
-                performSeek(reloadPos)
-                exoPlayer.playWhenReady = true
+                targetStartPosMs = clampedReload
+                targetPlayWhenReady = reloadPlayWhenReady ?: true
+                currentPositionMs = clampedReload
+                pendingSeekPositionMs = clampedReload.takeIf { it > 0L }
+                pendingSeekTimestampMs = System.currentTimeMillis()
+                isSeekSettling = clampedReload > 0L
+                persistCurrentVideoMemory(positionOverrideMs = clampedReload)
             }
             shouldForceResume && resumablePos > 0L -> {
                 pendingResumePromptMs = null
-                exoPlayer.seekTo(resumablePos)
+                targetStartPosMs = resumablePos
+                targetPlayWhenReady = true
                 currentPositionMs = resumablePos
-                exoPlayer.playWhenReady = true
+                pendingSeekPositionMs = resumablePos
+                pendingSeekTimestampMs = System.currentTimeMillis()
+                isSeekSettling = true
                 persistCurrentVideoMemory(resumablePos)
             }
             settings.resumePlaybackMode == ResumePlaybackMode.ASK && hasPartialProgress && !shouldForceResume -> {
                 pendingResumePromptMs = resumablePos
                 resumePromptCountdownSec = 4
+                targetStartPosMs = 0L
+                targetPlayWhenReady = false
                 currentPositionMs = 0L
-                exoPlayer.seekTo(0L)
-                exoPlayer.playWhenReady = false
+                pendingSeekPositionMs = null
+                isSeekSettling = false
                 onSavePlaybackProgress(currentVideo, resumablePos, effectiveDuration, false)
             }
             settings.resumePlaybackMode == ResumePlaybackMode.RESUME && resumablePos > 0L -> {
                 pendingResumePromptMs = null
-                exoPlayer.seekTo(resumablePos)
+                targetStartPosMs = resumablePos
+                targetPlayWhenReady = true
                 currentPositionMs = resumablePos
-                exoPlayer.playWhenReady = true
+                pendingSeekPositionMs = resumablePos
+                pendingSeekTimestampMs = System.currentTimeMillis()
+                isSeekSettling = true
                 persistCurrentVideoMemory(resumablePos)
             }
             else -> {
                 pendingResumePromptMs = null
+                targetStartPosMs = 0L
+                targetPlayWhenReady = true
                 currentPositionMs = 0L
-                exoPlayer.seekTo(0L)
-                exoPlayer.playWhenReady = true
+                pendingSeekPositionMs = null
+                isSeekSettling = false
                 persistCurrentVideoMemory(0L)
             }
         }
+
+        // Ensure PlayerView points at the active ExoPlayer instance (guards decoder switches against black screen)
+        activePlayerView?.let { pv ->
+            if (pv.player !== exoPlayer) {
+                pv.player = exoPlayer
+            }
+        }
+        exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+        exoPlayer.setMediaItem(mediaItem, targetStartPosMs)
+        exoPlayer.setPlaybackSpeed(playbackSpeed)
+        exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+        exoPlayer.repeatMode = if (loopSingleActive) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        exoPlayer.volume = if (isMuted) 0f else 1f
+        exoPlayer.playWhenReady = targetPlayWhenReady
+        exoPlayer.prepare()
     }
 
     fun executePlayerExitImmediately() {
@@ -2220,14 +2264,19 @@ fun VideoPlayerScreen(
                             if (latestIsLargeOrMkvVideo && !disableMatroskaCuesFallback && !hasAttemptedSeekSnapRecovery) {
                                 hasAttemptedSeekSnapRecovery = true
                                 preservedReloadPositionMs = target
+                                preservedReloadPlayWhenReady = exoPlayer.playWhenReady
                                 disableMatroskaCuesFallback = true
                             }
                             return
                         }
-                        pendingSeekPositionMs = null
-                        isSeekSettling = false
-                        if (!isScrubbing) {
-                            currentPositionMs = landedPos
+                        if (exoPlayer.playbackState == Player.STATE_READY && !exoPlayer.isLoading) {
+                            pendingSeekPositionMs = null
+                            isSeekSettling = false
+                            if (!isScrubbing) {
+                                currentPositionMs = landedPos
+                            }
+                        } else if (!isScrubbing) {
+                            currentPositionMs = landedPos.takeIf { it > 0L } ?: target
                         }
                     }
                 }
@@ -2238,6 +2287,11 @@ fun VideoPlayerScreen(
                     ?: currentPositionMs.takeIf { it > 0L }
                     ?: exoPlayer.currentPosition)
                     .coerceAtLeast(0L)
+                android.util.Log.e(
+                    "AuraPlayer",
+                    "PlaybackException [${error.errorCodeName}] at ${recoveryPos}ms (decoder=$activeDecoderMode)",
+                    error
+                )
                 val isDecoderError = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
                     error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
                     error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
@@ -2245,14 +2299,28 @@ fun VideoPlayerScreen(
                 if (latestIsLargeOrMkvVideo && !isDecoderError && !disableMatroskaCuesFallback && !hasAttemptedSeekSnapRecovery) {
                     hasAttemptedSeekSnapRecovery = true
                     preservedReloadPositionMs = recoveryPos
+                    preservedReloadPlayWhenReady = exoPlayer.playWhenReady
                     disableMatroskaCuesFallback = true
                 } else if (isDecoderError && activeDecoderMode != DecoderPriority.SW && !hasAttemptedSwDecoderRecovery) {
                     hasAttemptedSwDecoderRecovery = true
                     preservedReloadPositionMs = recoveryPos
+                    preservedReloadPlayWhenReady = exoPlayer.playWhenReady
                     activeDecoderMode = DecoderPriority.SW
+                    showCenterToast("Switching to SW decoder")
+                } else if (!hasAttemptedErrorRePrepare && recoveryPos > 0L) {
+                    hasAttemptedErrorRePrepare = true
+                    val resumePlay = exoPlayer.playWhenReady
+                    pendingSeekPositionMs = recoveryPos
+                    pendingSeekTimestampMs = System.currentTimeMillis()
+                    isSeekSettling = true
+                    exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                    exoPlayer.seekTo(recoveryPos)
+                    exoPlayer.playWhenReady = resumePlay
+                    exoPlayer.prepare()
                 } else {
                     pendingSeekPositionMs = null
                     isSeekSettling = false
+                    showCenterToast("Playback error: ${error.errorCodeName}")
                 }
             }
 
@@ -2496,7 +2564,11 @@ fun VideoPlayerScreen(
                 latestPersistCurrentVideoMemory(null, exoPlayer.playbackState == Player.STATE_ENDED)
             }
             exoPlayer.removeListener(listener)
-            activePlayerView?.player = null
+            // Only detach PlayerView if it is still bound to THIS disposed ExoPlayer instance;
+            // prevents decoder switches from clearing the newly bound player's video surface.
+            if (activePlayerView?.player === exoPlayer) {
+                activePlayerView?.player = null
+            }
             exoPlayer.playWhenReady = false
             // Release ExoPlayer asynchronously after the UI navigation frame commits so closing feels instant (<16ms)
             Handler(Looper.getMainLooper()).post {
@@ -2592,6 +2664,7 @@ fun VideoPlayerScreen(
                 ) {
                     hasAttemptedSeekSnapRecovery = true
                     preservedReloadPositionMs = pendingTarget
+                    preservedReloadPlayWhenReady = exoPlayer.playWhenReady
                     disableMatroskaCuesFallback = true
                 } else if (settledNearTarget || readyAfterSettling || elapsedSinceSeek >= 4_500L) {
                     pendingSeekPositionMs = null
@@ -5245,7 +5318,7 @@ fun VideoPlayerScreen(
                         },
                         onToggleSwAudioDecoder = { enabled ->
                             useSwAudioDecoder = enabled
-                            preservedReloadPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                            capturePlaybackStateForReload()
                             activeDecoderMode = if (enabled) DecoderPriority.HW_PLUS else DecoderPriority.HW
                             showCenterToast(
                                 if (enabled) "FFmpeg SW Audio Decoder: ON" else "HW Audio Decoder: ON"
@@ -5503,7 +5576,7 @@ fun VideoPlayerScreen(
             activeDecoder = activeDecoderMode,
             onSelectDecoder = { chosen ->
                 if (chosen != activeDecoderMode) {
-                    preservedReloadPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    capturePlaybackStateForReload()
                     activeDecoderMode = chosen
                     showCenterToast("Switched to ${chosen.label}")
                 }

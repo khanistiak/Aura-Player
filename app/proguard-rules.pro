@@ -1,21 +1,35 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# Preserve line numbers, signatures, and annotations for clean crash traces and reflection safety
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Media3 / ExoPlayer core, UI, extractors, session, and decoders
+-keep class androidx.media3.** { *; }
+-dontwarn androidx.media3.**
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Custom Renderers, Audio Listeners, Extractors, and FFmpeg / Software decoder extensions
+-keep class * extends androidx.media3.exoplayer.BaseRenderer { *; }
+-keep class * extends androidx.media3.exoplayer.audio.AudioRendererEventListener { *; }
+-keep class * extends androidx.media3.extractor.Extractor { *; }
+-keep class androidx.media3.decoder.ffmpeg.** { *; }
+-dontwarn androidx.media3.decoder.ffmpeg.**
+-keep class org.jellyfin.media3.** { *; }
+-dontwarn org.jellyfin.media3.**
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Legacy ExoPlayer & Peerless FFmpeg package guards
+-keep class com.google.android.exoplayer2.** { *; }
+-dontwarn com.google.android.exoplayer2.**
+-keep class io.github.peerless2012.** { *; }
+-dontwarn io.github.peerless2012.**
+
+# Native JNI callbacks and native methods
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+
+# Aura Player playback service, custom renderer factory, and seek/thumbnail extractors
+-keep class com.istiak.auraplayer.PlaybackService { *; }
+-keep class com.istiak.auraplayer.SyncOffsetRenderersFactory { *; }
+-keep class com.istiak.auraplayer.SyncOffsetTextRenderer { *; }
+-keep class com.istiak.auraplayer.DecoderPriority { *; }
+-keep class com.istiak.auraplayer.SeekThumbnailProvider { *; }
+-keep class com.istiak.auraplayer.ThumbnailCacheManager { *; }
+-keep class com.istiak.auraplayer.VideoThumbnailFetcher { *; }

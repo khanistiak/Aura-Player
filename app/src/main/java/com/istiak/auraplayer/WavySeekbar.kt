@@ -494,58 +494,73 @@ class SeekThumbnailProvider(context: Context) {
             runCatching { prevPfd.close() }
         }
 
-        val created = MediaMetadataRetriever()
+        var activeRetriever: MediaMetadataRetriever? = null
         var openedPfd: ParcelFileDescriptor? = null
-        var initialized = false
 
-        // 1. For content:// URIs, try setDataSource(context, uri) first, then ParcelFileDescriptor fallback
+        fun tryBindRetriever(block: (MediaMetadataRetriever) -> ParcelFileDescriptor?): Boolean {
+            val candidate = MediaMetadataRetriever()
+            return try {
+                val pfd = block(candidate)
+                if (isReleased) {
+                    runCatching { candidate.release() }
+                    runCatching { pfd?.close() }
+                    false
+                } else {
+                    activeRetriever = candidate
+                    openedPfd = pfd
+                    true
+                }
+            } catch (_: Throwable) {
+                runCatching { candidate.release() }
+                false
+            }
+        }
+
+        // 1. For content:// URIs, try setDataSource(context, uri) first, then fresh-retriever ParcelFileDescriptor fallback
         if (videoUri.scheme.equals("content", ignoreCase = true)) {
-            initialized = runCatching {
-                created.setDataSource(appContext, videoUri)
-                true
-            }.getOrDefault(false)
-
-            if (!initialized) {
-                initialized = runCatching {
+            if (!tryBindRetriever { r ->
+                    r.setDataSource(appContext, videoUri)
+                    null
+                }
+            ) {
+                tryBindRetriever { r ->
                     val pfd = appContext.contentResolver.openFileDescriptor(videoUri, "r")
-                    if (pfd != null) {
-                        created.setDataSource(pfd.fileDescriptor)
-                        openedPfd = pfd
-                        true
-                    } else {
-                        false
+                        ?: throw IllegalStateException("Unable to open PFD")
+                    try {
+                        r.setDataSource(pfd.fileDescriptor)
+                        pfd
+                    } catch (t: Throwable) {
+                        runCatching { pfd.close() }
+                        throw t
                     }
-                }.getOrDefault(false)
-                if (!initialized) {
-                    runCatching { openedPfd?.close() }
-                    openedPfd = null
                 }
             }
         }
 
         // 2. Direct file path fallback (or primary for file:// / path URIs)
-        if (!initialized) {
+        if (activeRetriever == null) {
             val candidatePath = filePath?.takeIf { it.isNotBlank() }
                 ?: videoUri.takeIf { it.scheme.equals("file", ignoreCase = true) || it.scheme == null }?.path
             val localFile = candidatePath?.let { File(it) }
             if (localFile != null && localFile.exists() && localFile.canRead()) {
-                initialized = runCatching {
-                    created.setDataSource(localFile.absolutePath)
-                    true
-                }.getOrDefault(false)
+                tryBindRetriever { r ->
+                    r.setDataSource(localFile.absolutePath)
+                    null
+                }
             }
         }
 
         // 3. Generic setDataSource(context, uri) fallback for non-content schemes
-        if (!initialized && !videoUri.scheme.equals("content", ignoreCase = true)) {
-            initialized = runCatching {
-                created.setDataSource(appContext, videoUri)
-                true
-            }.getOrDefault(false)
+        if (activeRetriever == null && !videoUri.scheme.equals("content", ignoreCase = true)) {
+            tryBindRetriever { r ->
+                r.setDataSource(appContext, videoUri)
+                null
+            }
         }
 
-        if (!initialized || isReleased) {
-            runCatching { created.release() }
+        val created = activeRetriever
+        if (created == null || isReleased) {
+            runCatching { created?.release() }
             runCatching { openedPfd?.close() }
             return null
         }
