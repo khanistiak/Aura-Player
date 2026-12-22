@@ -25,8 +25,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -35,6 +37,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -1769,12 +1772,16 @@ fun AuraPlayerApp(
     val usePitchBlackRoot = isInPictureInPictureMode ||
         activePlayingVideo != null ||
         pendingExternalVideoRequest != null
+    var lastActivePlayingVideo by remember { mutableStateOf<VideoItem?>(null) }
+    if (activePlayingVideo != null) {
+        lastActivePlayingVideo = activePlayingVideo
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(if (usePitchBlackRoot) Color.Black else Color.Transparent)
     ) {
-        Crossfade(
+        AnimatedContent(
             targetState = when {
                 pendingExternalVideoRequest != null -> "PREPARING_EXTERNAL"
                 activePlayingVideo != null -> "PLAYER"
@@ -1792,7 +1799,30 @@ fun AuraPlayerApp(
                 overlayScreen == ActiveOverlayScreen.VAULT -> "VAULT"
                 else -> "MAIN"
             },
-            animationSpec = snap(),
+            transitionSpec = {
+                when {
+                    targetState == "PREPARING_EXTERNAL" || initialState == "PREPARING_EXTERNAL" -> {
+                        fadeIn(snap()) togetherWith fadeOut(snap())
+                    }
+                    targetState == "PLAYER" -> {
+                        (fadeIn(tween(durationMillis = 220, easing = FastOutSlowInEasing)) +
+                            scaleIn(initialScale = 0.95f, animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing))) togetherWith
+                            (fadeOut(tween(durationMillis = 180, easing = FastOutSlowInEasing)) +
+                                scaleOut(targetScale = 0.98f, animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)))
+                    }
+                    initialState == "PLAYER" -> {
+                        (fadeIn(tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
+                            scaleIn(initialScale = 0.97f, animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing))) togetherWith
+                            (fadeOut(tween(durationMillis = 180, easing = FastOutSlowInEasing)) +
+                                scaleOut(targetScale = 0.95f, animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)))
+                    }
+                    else -> {
+                        (fadeIn(tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
+                            scaleIn(initialScale = 0.98f, animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing))) togetherWith
+                            fadeOut(tween(durationMillis = 150, easing = FastOutSlowInEasing))
+                    }
+                }
+            },
             label = "root_navigation"
         ) { state ->
         when (state) {
@@ -1800,7 +1830,7 @@ fun AuraPlayerApp(
                 Box(modifier = Modifier.fillMaxSize().background(Color.Black))
             }
             "PLAYER" -> {
-                activePlayingVideo?.let { playing ->
+                (activePlayingVideo ?: lastActivePlayingVideo)?.let { playing ->
                     androidx.compose.runtime.key(playing.id, playing.uri.toString()) {
                         VideoPlayerScreen(
                             initialVideo = playing,
@@ -2725,6 +2755,7 @@ fun AuraPlayerApp(
                                     }
                                 },
                                 onRefreshLibrary = {
+                                    ThumbnailCacheManager.invalidateFailedAndMemoryCache(activity.applicationContext)
                                     refreshAllVideos(autoSeedIfEmpty = false)
                                 },
                                 onVideosUpdatedFromPullRefresh = { refreshedList ->

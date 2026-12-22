@@ -9,6 +9,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,7 +34,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,6 +60,8 @@ import androidx.compose.ui.unit.sp
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.istiak.auraplayer.ui.components.AuraLiquidShimmerPlaceholder
+import com.istiak.auraplayer.ui.components.pressBounce
 import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import com.istiak.auraplayer.ui.theme.CoralBadgeDark
 import com.istiak.auraplayer.ui.theme.FolderBadgeCoral
@@ -132,13 +139,17 @@ fun DirectoryVideoRow(
     val showProgressOverlay = DisplayField.PROGRESS_BAR in settings.enabledFields &&
         watchState.status == VideoWatchStatus.IN_PROGRESS
 
+    val rowInteractionSource = remember { MutableInteractionSource() }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
             .fillMaxWidth()
             .tvFocusHighlight(shape = RoundedCornerShape(14.dp), scaleOnFocus = 1.02f)
+            .pressBounce(interactionSource = rowInteractionSource, pressedScale = 0.96f)
             .background(rowBg)
             .combinedClickable(
+                interactionSource = rowInteractionSource,
+                indication = androidx.compose.material3.ripple(),
                 onClick = onPlay,
                 onLongClick = {
                     triggerLongPressHaptic(context, hapticFeedback)
@@ -196,14 +207,27 @@ fun DirectoryVideoRow(
                             fileSizeBytes = video.sizeBytes
                         )
                     }
-                    val imageRequest = remember(context, thumbnailKey) {
+                    val thumbnailRefreshGen by ThumbnailCacheManager.refreshGeneration.collectAsState()
+                    val imageRequest = remember(context, thumbnailKey, thumbnailRefreshGen) {
                         ImageRequest.Builder(context)
                             .data(thumbnailKey)
                             .size(400, 225)
-                            .memoryCacheKey(thumbnailKey.stableDiskKey)
+                            .memoryCacheKey("${thumbnailKey.stableDiskKey}_r$thumbnailRefreshGen")
                             .diskCacheKey(thumbnailKey.stableDiskKey)
                             .crossfade(200)
                             .build()
+                    }
+                    var isThumbLoading by remember(thumbnailKey, thumbnailRefreshGen) { mutableStateOf(true) }
+                    AuraLiquidShimmerPlaceholder(
+                        isDark = palette.isDark,
+                        animate = isThumbLoading
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Movie,
+                            contentDescription = null,
+                            tint = if (palette.isDark) Color.White.copy(alpha = 0.28f) else primaryAccent.copy(alpha = 0.35f),
+                            modifier = Modifier.size(28.dp)
+                        )
                     }
                     AsyncImage(
                         model = imageRequest,
@@ -211,6 +235,9 @@ fun DirectoryVideoRow(
                         contentDescription = video.displayName,
                         contentScale = ContentScale.Crop,
                         filterQuality = FilterQuality.Medium,
+                        onLoading = { isThumbLoading = true },
+                        onSuccess = { isThumbLoading = false },
+                        onError = { isThumbLoading = false },
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -398,13 +425,17 @@ fun DirectoryVideoGridCard(
     val showProgressOverlay = DisplayField.PROGRESS_BAR in settings.enabledFields &&
         watchState.status == VideoWatchStatus.IN_PROGRESS
 
+    val cardInteractionSource = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .tvFocusHighlight(shape = RoundedCornerShape(14.dp), scaleOnFocus = 1.04f)
+            .pressBounce(interactionSource = cardInteractionSource, pressedScale = 0.96f)
             .clip(RoundedCornerShape(14.dp))
             .background(cardBg)
             .combinedClickable(
+                interactionSource = cardInteractionSource,
+                indication = androidx.compose.material3.ripple(),
                 onClick = onPlay,
                 onLongClick = {
                     triggerLongPressHaptic(context, hapticFeedback)
@@ -463,14 +494,27 @@ fun DirectoryVideoGridCard(
                             fileSizeBytes = video.sizeBytes
                         )
                     }
-                    val imageRequest = remember(context, thumbnailKey) {
+                    val thumbnailRefreshGen by ThumbnailCacheManager.refreshGeneration.collectAsState()
+                    val imageRequest = remember(context, thumbnailKey, thumbnailRefreshGen) {
                         ImageRequest.Builder(context)
                             .data(thumbnailKey)
                             .size(400, 225)
-                            .memoryCacheKey(thumbnailKey.stableDiskKey)
+                            .memoryCacheKey("${thumbnailKey.stableDiskKey}_r$thumbnailRefreshGen")
                             .diskCacheKey(thumbnailKey.stableDiskKey)
                             .crossfade(200)
                             .build()
+                    }
+                    var isThumbLoading by remember(thumbnailKey, thumbnailRefreshGen) { mutableStateOf(true) }
+                    AuraLiquidShimmerPlaceholder(
+                        isDark = palette.isDark,
+                        animate = isThumbLoading
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Movie,
+                            contentDescription = null,
+                            tint = if (palette.isDark) Color.White.copy(alpha = 0.28f) else primaryAccent.copy(alpha = 0.35f),
+                            modifier = Modifier.size(30.dp)
+                        )
                     }
                     AsyncImage(
                         model = imageRequest,
@@ -478,6 +522,9 @@ fun DirectoryVideoGridCard(
                         contentDescription = video.title,
                         contentScale = ContentScale.Crop,
                         filterQuality = FilterQuality.Medium,
+                        onLoading = { isThumbLoading = true },
+                        onSuccess = { isThumbLoading = false },
+                        onError = { isThumbLoading = false },
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {

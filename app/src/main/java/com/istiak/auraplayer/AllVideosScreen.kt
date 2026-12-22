@@ -15,8 +15,8 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material3.Icon
@@ -32,6 +32,8 @@ import androidx.compose.ui.unit.sp
 import coil.ImageLoader
 import com.istiak.auraplayer.ui.components.ScrollAwareGlassLayoutState
 import com.istiak.auraplayer.ui.components.recordFrostedBackdrop
+import com.istiak.auraplayer.ui.components.rememberStaggeredEntryTracker
+import com.istiak.auraplayer.ui.components.staggeredFirstLoadEntry
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 
 /**
@@ -77,6 +79,8 @@ fun AllVideosScreen(
     val entries = groupedLibraryResult.entries
     val effectiveBackdropState = if (recordBackdrop) scrollLayout.backdropState else null
     val effectiveContentLayer = if (recordBackdrop) scrollLayout.contentGraphicsLayer else null
+    val gridEntryTracker = rememberStaggeredEntryTracker("all_videos_grid_$isGridLayout")
+    val listEntryTracker = rememberStaggeredEntryTracker("all_videos_list_$isGridLayout")
 
     if (isGridLayout) {
         LazyVerticalGrid(
@@ -133,16 +137,22 @@ fun AllVideosScreen(
                     AllVideosFilteredEmptyNotice()
                 }
             }
-            items(
+            itemsIndexed(
                 items = entries,
-                key = { it.stableKey },
-                contentType = { entry ->
+                key = { _, entry -> entry.stableKey },
+                contentType = { _, entry ->
                     when (entry) {
                         is LibraryDisplayEntry.Series -> "series_item"
                         is LibraryDisplayEntry.StandaloneVideo -> "video_item"
                     }
                 }
-            ) { entry ->
+            ) { index, entry ->
+                val staggerModifier = Modifier.staggeredFirstLoadEntry(
+                    itemKey = entry.stableKey,
+                    index = index,
+                    tracker = gridEntryTracker,
+                    isListAtTop = gridState.firstVisibleItemIndex == 0
+                )
                 when (entry) {
                     is LibraryDisplayEntry.Series -> {
                         val series = entry.group
@@ -157,14 +167,16 @@ fun AllVideosScreen(
                         val onLongPressCallback = remember(series, onToggleFolderSelection) {
                             { onToggleFolderSelection(series.orderedPlaylist) }
                         }
-                        SeriesGroupGridCard(
-                            series = series,
-                            settings = settings,
-                            imageLoader = imageLoader,
-                            isSelected = isSeriesSelected,
-                            onOpenSeries = onOpenCallback,
-                            onLongPress = onLongPressCallback
-                        )
+                        androidx.compose.foundation.layout.Box(modifier = staggerModifier) {
+                            SeriesGroupGridCard(
+                                series = series,
+                                settings = settings,
+                                imageLoader = imageLoader,
+                                isSelected = isSeriesSelected,
+                                onOpenSeries = onOpenCallback,
+                                onLongPress = onLongPressCallback
+                            )
+                        }
                     }
                     is LibraryDisplayEntry.StandaloneVideo -> {
                         val video = entry.video
@@ -184,16 +196,18 @@ fun AllVideosScreen(
                                 else onOpenVideoMenu(video)
                             }
                         }
-                        DirectoryVideoGridCard(
-                            video = video,
-                            settings = settings,
-                            imageLoader = imageLoader,
-                            playbackProgress = playbackProgress,
-                            isSelected = isSelected,
-                            onPlay = onPlayCallback,
-                            onLongPress = onLongPressCallback,
-                            onOpenMenu = onMenuCallback
-                        )
+                        androidx.compose.foundation.layout.Box(modifier = staggerModifier) {
+                            DirectoryVideoGridCard(
+                                video = video,
+                                settings = settings,
+                                imageLoader = imageLoader,
+                                playbackProgress = playbackProgress,
+                                isSelected = isSelected,
+                                onPlay = onPlayCallback,
+                                onLongPress = onLongPressCallback,
+                                onOpenMenu = onMenuCallback
+                            )
+                        }
                     }
                 }
             }
@@ -248,16 +262,22 @@ fun AllVideosScreen(
                     AllVideosFilteredEmptyNotice()
                 }
             }
-            items(
+            itemsIndexed(
                 items = entries,
-                key = { it.stableKey },
-                contentType = { entry ->
+                key = { _, entry -> entry.stableKey },
+                contentType = { _, entry ->
                     when (entry) {
                         is LibraryDisplayEntry.Series -> "series_item"
                         is LibraryDisplayEntry.StandaloneVideo -> "video_item"
                     }
                 }
-            ) { entry ->
+            ) { index, entry ->
+                val staggerModifier = Modifier.staggeredFirstLoadEntry(
+                    itemKey = entry.stableKey,
+                    index = index,
+                    tracker = listEntryTracker,
+                    isListAtTop = listState.firstVisibleItemIndex == 0
+                )
                 when (entry) {
                     is LibraryDisplayEntry.Series -> {
                         val series = entry.group
@@ -278,7 +298,8 @@ fun AllVideosScreen(
                             imageLoader = imageLoader,
                             isSelected = isSeriesSelected,
                             onOpenSeries = onOpenCallback,
-                            onLongPress = onLongPressCallback
+                            onLongPress = onLongPressCallback,
+                            modifier = staggerModifier
                         )
                     }
                     is LibraryDisplayEntry.StandaloneVideo -> {
@@ -307,7 +328,8 @@ fun AllVideosScreen(
                             isSelected = isSelected,
                             onPlay = onPlayCallback,
                             onLongPress = onLongPressCallback,
-                            onOpenActionSheet = onActionSheetCallback
+                            onOpenActionSheet = onActionSheetCallback,
+                            modifier = staggerModifier
                         )
                     }
                 }

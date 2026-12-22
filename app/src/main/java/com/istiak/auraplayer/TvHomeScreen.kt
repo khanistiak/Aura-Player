@@ -1,10 +1,21 @@
 package com.istiak.auraplayer
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -47,6 +59,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,7 +77,10 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -76,6 +92,8 @@ import androidx.compose.ui.unit.sp
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.istiak.auraplayer.ui.components.AuraLiquidShimmerPlaceholder
+import com.istiak.auraplayer.ui.components.pressBounce
 import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
@@ -288,80 +306,126 @@ fun TvHomeScreen(
                 )
             }
 
-            // Main Widescreen Content
+            // Main Widescreen Content with smooth AnimatedContent crossfade/scale
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                when {
-                    !hasMediaPermission -> {
-                        TvPermissionEmptyState(
-                            title = "Storage Access Required",
-                            subtitle = "Grant media access so Aura Player can display your videos and folders on Android TV.",
-                            actionLabel = "Grant Access",
-                            onAction = onRequestPermission
-                        )
-                    }
-                    isLoading && !hasLoadedOnce && videos.isEmpty() -> {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.fillMaxSize()
-                        ) {
-                            CircularProgressIndicator(
-                                color = TvAuraBlue,
-                                strokeWidth = 3.dp,
-                                modifier = Modifier.size(44.dp)
+                val tvContentKey = when {
+                    !hasMediaPermission -> "PERMISSION"
+                    isLoading && !hasLoadedOnce && videos.isEmpty() -> "LOADING"
+                    selectedFolder != null -> "FOLDER_${selectedFolder.path}"
+                    else -> "TAB_${activeTab.name}"
+                }
+                AnimatedContent(
+                    targetState = tvContentKey,
+                    transitionSpec = {
+                        val isFolderTransition = targetState.startsWith("FOLDER_") || initialState.startsWith("FOLDER_")
+                        if (isFolderTransition) {
+                            (fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                                scaleIn(initialScale = 0.96f, animationSpec = tween(220, easing = FastOutSlowInEasing))) togetherWith
+                                (fadeOut(tween(160, easing = FastOutSlowInEasing)) +
+                                    scaleOut(targetScale = 0.98f, animationSpec = tween(160, easing = FastOutSlowInEasing)))
+                        } else {
+                            fadeIn(tween(180, easing = FastOutSlowInEasing)) togetherWith
+                                fadeOut(tween(140, easing = FastOutSlowInEasing))
+                        }
+                    },
+                    label = "tv_main_content_transition"
+                ) { contentState ->
+                    when {
+                        contentState == "PERMISSION" -> {
+                            TvPermissionEmptyState(
+                                title = "Storage Access Required",
+                                subtitle = "Grant media access so Aura Player can display your videos and folders on Android TV.",
+                                actionLabel = "Grant Access",
+                                onAction = onRequestPermission
                             )
                         }
-                    }
-                    selectedFolder != null -> {
-                        TvFolderDetailGrid(
-                            folder = selectedFolder,
-                            settings = settings,
-                            imageLoader = imageLoader,
-                            playbackProgress = playbackProgress,
-                            onBack = { activeFolderPath = null },
-                            onPlayVideo = { vid -> onPlayVideo(vid, selectedFolder.videos) }
-                        )
-                    }
-                    else -> {
-                        when (activeTab) {
-                            TvNavTab.HOME, TvNavTab.AURA_SHARE -> {
-                                TvHomeOverviewContent(
-                                    featuredVideos = featuredVideos,
-                                    folders = filteredFolders,
-                                    dateTimeText = currentDateTimeText,
-                                    settings = settings,
-                                    imageLoader = imageLoader,
-                                    firstCardFocusRequester = if (featuredVideos.isNotEmpty()) initialFocusRequester else null,
-                                    onPlayFeatured = { item ->
-                                        if (continueWatchingItems.any { it.video.id == item.video.id }) {
-                                            onResumeContinueWatching(item.video)
-                                        } else {
-                                            onPlayVideo(item.video, filteredVideos)
+                        contentState == "LOADING" -> {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(24.dp),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 40.dp, vertical = 16.dp)
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    repeat(4) {
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .aspectRatio(16f / 9f)
+                                                .clip(RoundedCornerShape(16.dp))
+                                        ) {
+                                            AuraLiquidShimmerPlaceholder(isDark = false, animate = true)
                                         }
-                                    },
-                                    onOpenFolder = { folder -> activeFolderPath = folder.path }
-                                )
+                                    }
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    repeat(4) {
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(72.dp)
+                                                .clip(RoundedCornerShape(18.dp))
+                                        ) {
+                                            AuraLiquidShimmerPlaceholder(isDark = false, animate = true)
+                                        }
+                                    }
+                                }
                             }
-                            TvNavTab.ALL_VIDEOS -> {
-                                TvVideosGridContent(
-                                    title = "All Videos",
-                                    subtitle = "${filteredVideos.size} ${if (filteredVideos.size == 1) "video" else "videos"}",
-                                    videos = filteredVideos,
-                                    settings = settings,
-                                    imageLoader = imageLoader,
-                                    playbackProgress = playbackProgress,
-                                    onPlayVideo = { vid -> onPlayVideo(vid, filteredVideos) }
-                                )
-                            }
-                            TvNavTab.FOLDERS -> {
-                                TvFoldersOnlyContent(
-                                    folders = filteredFolders,
-                                    onOpenFolder = { folder -> activeFolderPath = folder.path }
-                                )
-                            }
+                        }
+                        contentState.startsWith("FOLDER_") && selectedFolder != null -> {
+                            TvFolderDetailGrid(
+                                folder = selectedFolder,
+                                settings = settings,
+                                imageLoader = imageLoader,
+                                playbackProgress = playbackProgress,
+                                onBack = { activeFolderPath = null },
+                                onPlayVideo = { vid -> onPlayVideo(vid, selectedFolder.videos) }
+                            )
+                        }
+                        contentState == "TAB_ALL_VIDEOS" -> {
+                            TvVideosGridContent(
+                                title = "All Videos",
+                                subtitle = "${filteredVideos.size} ${if (filteredVideos.size == 1) "video" else "videos"}",
+                                videos = filteredVideos,
+                                settings = settings,
+                                imageLoader = imageLoader,
+                                playbackProgress = playbackProgress,
+                                onPlayVideo = { vid -> onPlayVideo(vid, filteredVideos) }
+                            )
+                        }
+                        contentState == "TAB_FOLDERS" -> {
+                            TvFoldersOnlyContent(
+                                folders = filteredFolders,
+                                onOpenFolder = { folder -> activeFolderPath = folder.path }
+                            )
+                        }
+                        else -> {
+                            TvHomeOverviewContent(
+                                featuredVideos = featuredVideos,
+                                folders = filteredFolders,
+                                dateTimeText = currentDateTimeText,
+                                settings = settings,
+                                imageLoader = imageLoader,
+                                firstCardFocusRequester = if (featuredVideos.isNotEmpty()) initialFocusRequester else null,
+                                onPlayFeatured = { item ->
+                                    if (continueWatchingItems.any { it.video.id == item.video.id }) {
+                                        onResumeContinueWatching(item.video)
+                                    } else {
+                                        onPlayVideo(item.video, filteredVideos)
+                                    }
+                                },
+                                onOpenFolder = { folder -> activeFolderPath = folder.path }
+                            )
                         }
                     }
                 }
@@ -441,10 +505,29 @@ private fun TvTopNavigationBar(
             }
         }
 
-        // Center: Rounded pill navigation bar [Home | All Videos | Folders | Aura Share]
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        // Center: Rounded pill navigation bar [Home | All Videos | Folders | Aura Share] with sliding royal-blue pill
+        val density = LocalDensity.current
+        val tabBounds = remember { mutableStateOf(mapOf<TvNavTab, Pair<Float, Float>>()) }
+        val activeBounds = tabBounds.value[activeTab]
+        val indicatorOffsetDp by animateDpAsState(
+            targetValue = with(density) { (activeBounds?.first ?: 0f).toDp() },
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMedium
+            ),
+            label = "tv_tab_pill_offset"
+        )
+        val indicatorWidthDp by animateDpAsState(
+            targetValue = with(density) { (activeBounds?.second ?: 0f).toDp() },
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMedium
+            ),
+            label = "tv_tab_pill_width"
+        )
+
+        Box(
+            contentAlignment = Alignment.CenterStart,
             modifier = Modifier
                 .shadow(
                     elevation = 10.dp,
@@ -458,47 +541,73 @@ private fun TvTopNavigationBar(
                 .padding(horizontal = 6.dp, vertical = 5.dp)
                 .testTag("tv_nav_pill")
         ) {
-            TvNavTab.entries.forEach { tab ->
-                val isSelected = activeTab == tab
-                val bg = if (isSelected) TvAuraBlue else Color.Transparent
-                val contentColor = if (isSelected) Color.White else TvTextSecondary
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+            if (activeBounds != null && indicatorWidthDp > 0.dp) {
+                Box(
                     modifier = Modifier
-                        .then(
-                            if (tab == TvNavTab.HOME && homeTabFocusRequester != null) {
-                                Modifier.focusRequester(homeTabFocusRequester)
-                            } else {
-                                Modifier
-                            }
-                        )
-                        .tvFocusHighlight(
-                            shape = CircleShape,
-                            scaleOnFocus = 1.05f,
-                            borderWidth = 2.dp,
-                            borderColor = TvAuraBlue,
-                            glowElevation = 6.dp
-                        )
+                        .offset(x = indicatorOffsetDp)
+                        .width(indicatorWidthDp)
+                        .height(38.dp)
                         .clip(CircleShape)
-                        .background(bg)
-                        .clickable(role = Role.Tab) { onSelectTab(tab) }
-                        .padding(horizontal = 18.dp, vertical = 9.dp)
-                        .testTag("tv_nav_tab_${tab.name.lowercase()}")
-                ) {
-                    Icon(
-                        imageVector = tab.icon,
-                        contentDescription = tab.label,
-                        tint = contentColor,
-                        modifier = Modifier.size(17.dp)
+                        .background(TvAuraBlue)
+                        .testTag("tv_nav_sliding_indicator")
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                TvNavTab.entries.forEach { tab ->
+                    val isSelected = activeTab == tab
+                    val contentColor by animateColorAsState(
+                        targetValue = if (isSelected) Color.White else TvTextSecondary,
+                        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                        label = "tv_tab_content_color_${tab.name}"
                     )
-                    Text(
-                        text = tab.label,
-                        color = contentColor,
-                        fontSize = 13.5.sp,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        maxLines = 1
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        modifier = Modifier
+                            .onGloballyPositioned { coords ->
+                                val x = coords.positionInParent().x
+                                val w = coords.size.width.toFloat()
+                                val current = tabBounds.value[tab]
+                                if (current == null || kotlin.math.abs(current.first - x) > 0.5f || kotlin.math.abs(current.second - w) > 0.5f) {
+                                    tabBounds.value = tabBounds.value + (tab to (x to w))
+                                }
+                            }
+                            .then(
+                                if (tab == TvNavTab.HOME && homeTabFocusRequester != null) {
+                                    Modifier.focusRequester(homeTabFocusRequester)
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .tvFocusHighlight(
+                                shape = CircleShape,
+                                scaleOnFocus = 1.05f,
+                                borderWidth = 2.dp,
+                                borderColor = TvAuraBlue,
+                                glowElevation = 6.dp
+                            )
+                            .clip(CircleShape)
+                            .clickable(role = Role.Tab) { onSelectTab(tab) }
+                            .padding(horizontal = 18.dp, vertical = 9.dp)
+                            .testTag("tv_nav_tab_${tab.name.lowercase()}")
+                    ) {
+                        Icon(
+                            imageVector = tab.icon,
+                            contentDescription = tab.label,
+                            tint = contentColor,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Text(
+                            text = tab.label,
+                            color = contentColor,
+                            fontSize = 13.5.sp,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }
@@ -1018,6 +1127,7 @@ private fun TvVideoThumbnailCard(
         video.title.ifBlank { video.displayName.substringBeforeLast('.') }
     }
 
+    val cardInteractionSource = remember { MutableInteractionSource() }
     Column(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier
@@ -1028,8 +1138,14 @@ private fun TvVideoThumbnailCard(
                 borderColor = TvAuraBlue,
                 glowElevation = 10.dp
             )
+            .pressBounce(interactionSource = cardInteractionSource, pressedScale = 0.96f)
             .clip(RoundedCornerShape(18.dp))
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(
+                interactionSource = cardInteractionSource,
+                indication = androidx.compose.material3.ripple(),
+                role = Role.Button,
+                onClick = onClick
+            )
             .padding(4.dp)
             .testTag("tv_video_card_${video.id}")
     ) {
@@ -1073,14 +1189,27 @@ private fun TvVideoThumbnailCard(
                         fileSizeBytes = video.sizeBytes
                     )
                 }
-                val request = remember(context, thumbnailKey) {
+                val thumbnailRefreshGen by ThumbnailCacheManager.refreshGeneration.collectAsState()
+                val request = remember(context, thumbnailKey, thumbnailRefreshGen) {
                     ImageRequest.Builder(context)
                         .data(thumbnailKey)
                         .size(480, 270)
-                        .memoryCacheKey(thumbnailKey.stableDiskKey)
+                        .memoryCacheKey("${thumbnailKey.stableDiskKey}_r$thumbnailRefreshGen")
                         .diskCacheKey(thumbnailKey.stableDiskKey)
                         .crossfade(180)
                         .build()
+                }
+                var isThumbLoading by remember(thumbnailKey, thumbnailRefreshGen) { mutableStateOf(true) }
+                AuraLiquidShimmerPlaceholder(
+                    isDark = false,
+                    animate = isThumbLoading
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Movie,
+                        contentDescription = null,
+                        tint = TvAuraBlue.copy(alpha = 0.34f),
+                        modifier = Modifier.size(34.dp)
+                    )
                 }
                 AsyncImage(
                     model = request,
@@ -1088,6 +1217,9 @@ private fun TvVideoThumbnailCard(
                     contentDescription = displayTitle,
                     contentScale = ContentScale.Crop,
                     filterQuality = FilterQuality.Medium,
+                    onLoading = { isThumbLoading = true },
+                    onSuccess = { isThumbLoading = false },
+                    onError = { isThumbLoading = false },
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
@@ -1164,6 +1296,7 @@ private fun TvFolderCard(
     val cardShape = RoundedCornerShape(18.dp)
     val metadataText = remember(folder) { formatTvFolderMeta(folder) }
 
+    val cardInteractionSource = remember { MutableInteractionSource() }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -1175,6 +1308,7 @@ private fun TvFolderCard(
                 borderColor = TvAuraBlue,
                 glowElevation = 10.dp
             )
+            .pressBounce(interactionSource = cardInteractionSource, pressedScale = 0.96f)
             .shadow(
                 elevation = 4.dp,
                 shape = cardShape,
@@ -1184,7 +1318,12 @@ private fun TvFolderCard(
             .clip(cardShape)
             .background(TvGlassCardBg)
             .border(1.dp, TvGlassBorder, cardShape)
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(
+                interactionSource = cardInteractionSource,
+                indication = androidx.compose.material3.ripple(),
+                role = Role.Button,
+                onClick = onClick
+            )
             .padding(horizontal = 16.dp, vertical = 14.dp)
             .testTag("tv_folder_card_${folder.name}")
     ) {

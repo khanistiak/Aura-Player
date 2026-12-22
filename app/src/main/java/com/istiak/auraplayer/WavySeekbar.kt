@@ -5,7 +5,10 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.util.LruCache
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -80,19 +83,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.istiak.auraplayer.ui.theme.PlayerSeekPeriwinkle
+import java.io.File
 import java.util.Locale
+import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -105,32 +108,42 @@ private data class SeekThumbRequest(
 )
 
 private sealed interface SeekFrameExtractOutcome {
-    data class Frame(val bitmap: ImageBitmap?) : SeekFrameExtractOutcome
+    data class Frame(val bitmap: Bitmap?) : SeekFrameExtractOutcome
     data object Unsupported : SeekFrameExtractOutcome
 }
 
 /**
- * Crash-safe asynchronous scrub frame extractor backed by a reusable per-URI
- * [MediaMetadataRetriever] session and a 48-entry `LruCache<Long, ImageBitmap>` quantized
- * into 4-second buckets (`(targetMs / 4000L) * 4000L`).
- * - Throttles decode requests during continuous scrubbing (~280ms interval) without canceling
- *   the active decode job on every finger movement, and immediately decodes the final
- *   target frame on gesture end so previews continuously advance and settle accurately.
- * - Falls back to the nearest already-cached `ImageBitmap` (by `abs(key - bucketMs)`) while
- *   the single active decode runs on `Dispatchers.IO`, avoiding placeholder flicker.
- * - Decodes orientation-matched crisp thumbnails (`180x320` for portrait videos, `320x180` for
- *   landscape videos) inside `runCatching` and `withTimeoutOrNull(2500L)` for sharp, fast
- *   scrubbing on both `9:16` portrait clips and heavy 4K H.265/HDR MKV files.
+ * Crash-safe asynchronous scrub frame extractor backed by a single reusable per-video
+ * [MediaMetadataRetriever] running on a dedicated single-thread IO executor and a 64-entry
+ * `LruCache<Long, Bitmap>` keyed by 2-second buckets (`timeMs / 2000L`).
+ * - Eagerly initializes the retriever `dataSource` once per video (supporting local paths,
+ *   `content://` URIs, and `ParcelFileDescriptor` fallback) and releases it in [release].
+ * - Debounces scrub requests (~100ms) while keeping the last successfully decoded preview
+ *   visible (never resetting back to the empty placeholder during active scrubbing).
+ * - Handles H.265/HEVC/HDR/Dolby Vision containers via `getScaledFrameAtTime(OPTION_CLOSEST_SYNC)`
+ *   with safe fallback to `getFrameAtTime(OPTION_CLOSEST_SYNC)`, `OPTION_CLOSEST`, and
+ *   software `ARGB_8888` conversion for `HARDWARE` bitmaps.
  */
 @Stable
 class SeekThumbnailProvider(context: Context) {
     private val appContext = context.applicationContext
-    private val cache = object : LruCache<Long, ImageBitmap>(48) {}
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val cache = object : LruCache<Long, Bitmap>(64) {}
+    private val imageCache = object : LruCache<Long, ImageBitmap>(64) {}
+    private val workerExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "aura-seek-thumb").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
+    private val workerDispatcher = workerExecutor.asCoroutineDispatcher()
+    private val scope = CoroutineScope(SupervisorJob() + workerDispatcher)
     private val requestChannel = Channel<SeekThumbRequest>(Channel.CONFLATED)
 
     @Volatile
     private var activeVideoKeyStr: String? = null
+
+    @Volatile
+    private var activeFilePath: String? = null
 
     @Volatile
     private var latestRequestedUri: Uri? = null
@@ -142,6 +155,9 @@ class SeekThumbnailProvider(context: Context) {
     private var isUnsupportedUri: Boolean = false
 
     @Volatile
+    private var retrieverInitFailures: Int = 0
+
+    @Volatile
     private var isReleased: Boolean = false
 
     @Volatile
@@ -150,11 +166,9 @@ class SeekThumbnailProvider(context: Context) {
     @Volatile
     private var hasDetectedMetadataOrientation: Boolean = false
 
-    @Volatile
-    private var activeExtractionDeferred: Deferred<SeekFrameExtractOutcome>? = null
-
     private val retrieverLock = Any()
     private var sessionRetriever: MediaMetadataRetriever? = null
+    private var sessionPfd: ParcelFileDescriptor? = null
     private var sessionRetrieverUriKey: String? = null
 
     private var currentScrubPreview by mutableStateOf<ImageBitmap?>(null)
@@ -177,7 +191,7 @@ class SeekThumbnailProvider(context: Context) {
                     if (!req.immediate) {
                         val nowMs = System.nanoTime() / 1_000_000L
                         val elapsedMs = (nowMs - lastDecodeStartMs).coerceAtLeast(0L)
-                        val throttleWaitMs = (280L - elapsedMs).coerceAtLeast(0L)
+                        val throttleWaitMs = (SCRUB_DEBOUNCE_MS - elapsedMs).coerceAtLeast(SCRUB_DEBOUNCE_MS / 2L)
                         if (throttleWaitMs > 0L) {
                             delay(throttleWaitMs)
                             if (!isActive || isReleased) break
@@ -204,18 +218,27 @@ class SeekThumbnailProvider(context: Context) {
                         continue
                     }
 
-                    val cached = cache.get(bucketMs)
-                    if (cached != null) {
+                    // bucketMs < 0 is a pre-warm request when player opens the video
+                    if (bucketMs < 0L) {
+                        synchronized(retrieverLock) {
+                            ensureSessionRetrieverLocked(uri, activeFilePath)
+                        }
+                        continue
+                    }
+
+                    val bucketKey = cacheKeyFor(bucketMs)
+                    val cachedImage = resolveCachedImageBitmap(bucketKey)
+                    if (cachedImage != null) {
                         withContext(Dispatchers.Main.immediate) {
                             if (!isReleased && uriStr == activeVideoKeyStr) {
-                                currentScrubPreview = cached
+                                currentScrubPreview = cachedImage
                             }
                         }
                         continue
                     }
 
                     lastDecodeStartMs = System.nanoTime() / 1_000_000L
-                    val outcome = extractWithTimeout(uri, bucketMs)
+                    val outcome = extractFrameBitmap(uri, activeFilePath, bucketMs)
                     if (!isActive || isReleased || uriStr != activeVideoKeyStr) {
                         continue
                     }
@@ -224,15 +247,20 @@ class SeekThumbnailProvider(context: Context) {
                         if (!isReleased && uriStr == activeVideoKeyStr) {
                             when (outcome) {
                                 SeekFrameExtractOutcome.Unsupported -> {
-                                    isUnsupportedUri = true
-                                    currentScrubPreview = null
+                                    retrieverInitFailures++
+                                    if (retrieverInitFailures >= 3) {
+                                        isUnsupportedUri = true
+                                    }
                                 }
                                 is SeekFrameExtractOutcome.Frame -> {
+                                    retrieverInitFailures = 0
                                     val extracted = outcome.bitmap
-                                    if (extracted != null) {
-                                        cache.put(bucketMs, extracted)
+                                    if (extracted != null && !extracted.isRecycled) {
+                                        val img = extracted.asImageBitmap()
+                                        cache.put(bucketKey, extracted)
+                                        imageCache.put(bucketKey, img)
                                         cacheRevision++
-                                        currentScrubPreview = extracted
+                                        currentScrubPreview = img
                                     }
                                 }
                             }
@@ -247,7 +275,7 @@ class SeekThumbnailProvider(context: Context) {
                         newestBucket >= 0L &&
                         newestBucket != bucketMs &&
                         newestUri.toString() == activeVideoKeyStr &&
-                        cache.get(newestBucket) == null
+                        cache.get(cacheKeyFor(newestBucket)) == null
                     ) {
                         requestChannel.trySend(
                             SeekThumbRequest(uri = newestUri, bucketMs = newestBucket, immediate = false)
@@ -256,14 +284,34 @@ class SeekThumbnailProvider(context: Context) {
                 }
             } finally {
                 closeRetrieverSafely()
+                runCatching { workerExecutor.shutdown() }
             }
         }
     }
 
-    fun bucketFor(targetMs: Long): Long = (targetMs.coerceAtLeast(0L) / 4000L) * 4000L
+    fun bucketFor(targetMs: Long): Long = (targetMs.coerceAtLeast(0L) / BUCKET_DURATION_MS) * BUCKET_DURATION_MS
 
-    fun setVideoUri(videoUri: Uri?, initialIsPortrait: Boolean = false) {
+    private fun cacheKeyFor(targetMs: Long): Long = targetMs.coerceAtLeast(0L) / BUCKET_DURATION_MS
+
+    private fun resolveCachedImageBitmap(bucketKey: Long): ImageBitmap? {
+        imageCache.get(bucketKey)?.let { return it }
+        val bmp = cache.get(bucketKey) ?: return null
+        if (bmp.isRecycled) {
+            cache.remove(bucketKey)
+            return null
+        }
+        return bmp.asImageBitmap().also { imageCache.put(bucketKey, it) }
+    }
+
+    fun setVideoUri(
+        videoUri: Uri?,
+        initialIsPortrait: Boolean = false,
+        filePath: String? = null
+    ) {
         val nextKey = videoUri?.toString()
+        if (!filePath.isNullOrBlank()) {
+            activeFilePath = filePath
+        }
         if (nextKey == activeVideoKeyStr) {
             if (!hasDetectedMetadataOrientation && initialIsPortrait != activeVideoIsPortrait) {
                 activeVideoIsPortrait = initialIsPortrait
@@ -272,17 +320,23 @@ class SeekThumbnailProvider(context: Context) {
             return
         }
         activeVideoKeyStr = nextKey
+        activeFilePath = filePath
         latestRequestedUri = videoUri
         latestRequestedBucketMs = -1L
+        retrieverInitFailures = 0
         isUnsupportedUri = videoUri == null || isRemoteStreamUri(videoUri)
         activeVideoIsPortrait = initialIsPortrait
         hasDetectedMetadataOrientation = false
         isPortraitVideo = initialIsPortrait
-        runCatching { activeExtractionDeferred?.cancel() }
-        activeExtractionDeferred = null
         runCatching { cache.evictAll() }
+        runCatching { imageCache.evictAll() }
         currentScrubPreview = null
         cacheRevision++
+
+        if (videoUri != null && !isUnsupportedUri && !isReleased) {
+            // Pre-initialize single reusable MediaMetadataRetriever once when player opens video
+            requestChannel.trySend(SeekThumbRequest(uri = videoUri, bucketMs = -1L, immediate = true))
+        }
     }
 
     fun onScrubEnded(videoUri: Uri? = null, finalTargetMs: Long? = null) {
@@ -297,7 +351,7 @@ class SeekThumbnailProvider(context: Context) {
             val finalBucketMs = bucketFor(finalTargetMs)
             latestRequestedUri = videoUri
             latestRequestedBucketMs = finalBucketMs
-            val cached = cache.get(finalBucketMs)
+            val cached = resolveCachedImageBitmap(cacheKeyFor(finalBucketMs))
             if (cached != null) {
                 currentScrubPreview = cached
             } else {
@@ -310,24 +364,28 @@ class SeekThumbnailProvider(context: Context) {
 
     fun getThumbnailFor(videoUri: Uri?, targetMs: Long): ImageBitmap? {
         if (isReleased || videoUri == null || isRemoteStreamUri(videoUri)) return null
-        if (videoUri.toString() != activeVideoKeyStr || isUnsupportedUri) return null
+        if (videoUri.toString() != activeVideoKeyStr) return null
         @Suppress("UNUSED_VARIABLE")
         val rev = cacheRevision
-        val bucketMs = bucketFor(targetMs)
-        cache.get(bucketMs)?.let { return it }
+        val targetKey = cacheKeyFor(targetMs)
+        resolveCachedImageBitmap(targetKey)?.let { return it }
 
         val snapshot = runCatching { cache.snapshot() }.getOrNull()
         if (!snapshot.isNullOrEmpty()) {
-            var nearestBitmap: ImageBitmap? = null
+            var nearestKey: Long? = null
             var smallestDistance = Long.MAX_VALUE
-            for ((cachedBucketMs, bitmap) in snapshot) {
-                val distance = abs(cachedBucketMs - bucketMs)
-                if (distance < smallestDistance) {
-                    smallestDistance = distance
-                    nearestBitmap = bitmap
+            for ((cachedKey, bitmap) in snapshot) {
+                if (!bitmap.isRecycled) {
+                    val distance = abs(cachedKey - targetKey)
+                    if (distance < smallestDistance) {
+                        smallestDistance = distance
+                        nearestKey = cachedKey
+                    }
                 }
             }
-            if (nearestBitmap != null) return nearestBitmap
+            if (nearestKey != null) {
+                resolveCachedImageBitmap(nearestKey)?.let { return it }
+            }
         }
         return currentScrubPreview
     }
@@ -343,7 +401,7 @@ class SeekThumbnailProvider(context: Context) {
         val bucketMs = bucketFor(targetMs)
         latestRequestedUri = videoUri
         latestRequestedBucketMs = bucketMs
-        val cached = cache.get(bucketMs)
+        val cached = resolveCachedImageBitmap(cacheKeyFor(bucketMs))
         if (cached != null) {
             currentScrubPreview = cached
             return
@@ -356,10 +414,15 @@ class SeekThumbnailProvider(context: Context) {
         latestRequestedUri = null
         latestRequestedBucketMs = -1L
         runCatching { requestChannel.close() }
-        runCatching { activeExtractionDeferred?.cancel() }
-        activeExtractionDeferred = null
         runCatching { scope.cancel() }
+        runCatching {
+            workerExecutor.execute {
+                closeRetrieverSafely()
+                runCatching { workerExecutor.shutdown() }
+            }
+        }
         runCatching { cache.evictAll() }
+        runCatching { imageCache.evictAll() }
         currentScrubPreview = null
         cacheRevision++
     }
@@ -372,10 +435,15 @@ class SeekThumbnailProvider(context: Context) {
     private fun closeRetrieverSafely() {
         synchronized(retrieverLock) {
             val existing = sessionRetriever
+            val existingPfd = sessionPfd
             sessionRetriever = null
+            sessionPfd = null
             sessionRetrieverUriKey = null
             if (existing != null) {
                 runCatching { existing.release() }
+            }
+            if (existingPfd != null) {
+                runCatching { existingPfd.close() }
             }
         }
     }
@@ -407,7 +475,7 @@ class SeekThumbnailProvider(context: Context) {
         }.getOrNull()
     }
 
-    private fun ensureSessionRetrieverLocked(videoUri: Uri): MediaMetadataRetriever? {
+    private fun ensureSessionRetrieverLocked(videoUri: Uri, filePath: String?): MediaMetadataRetriever? {
         if (isReleased) return null
         val key = videoUri.toString()
         val existing = sessionRetriever
@@ -415,17 +483,70 @@ class SeekThumbnailProvider(context: Context) {
             return existing
         }
         val prev = sessionRetriever
+        val prevPfd = sessionPfd
         sessionRetriever = null
+        sessionPfd = null
         sessionRetrieverUriKey = null
         if (prev != null) {
             runCatching { prev.release() }
         }
+        if (prevPfd != null) {
+            runCatching { prevPfd.close() }
+        }
+
         val created = MediaMetadataRetriever()
-        val initialized = runCatching {
-            created.setDataSource(appContext, videoUri)
-        }.isSuccess
+        var openedPfd: ParcelFileDescriptor? = null
+        var initialized = false
+
+        // 1. For content:// URIs, try setDataSource(context, uri) first, then ParcelFileDescriptor fallback
+        if (videoUri.scheme.equals("content", ignoreCase = true)) {
+            initialized = runCatching {
+                created.setDataSource(appContext, videoUri)
+                true
+            }.getOrDefault(false)
+
+            if (!initialized) {
+                initialized = runCatching {
+                    val pfd = appContext.contentResolver.openFileDescriptor(videoUri, "r")
+                    if (pfd != null) {
+                        created.setDataSource(pfd.fileDescriptor)
+                        openedPfd = pfd
+                        true
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
+                if (!initialized) {
+                    runCatching { openedPfd?.close() }
+                    openedPfd = null
+                }
+            }
+        }
+
+        // 2. Direct file path fallback (or primary for file:// / path URIs)
+        if (!initialized) {
+            val candidatePath = filePath?.takeIf { it.isNotBlank() }
+                ?: videoUri.takeIf { it.scheme.equals("file", ignoreCase = true) || it.scheme == null }?.path
+            val localFile = candidatePath?.let { File(it) }
+            if (localFile != null && localFile.exists() && localFile.canRead()) {
+                initialized = runCatching {
+                    created.setDataSource(localFile.absolutePath)
+                    true
+                }.getOrDefault(false)
+            }
+        }
+
+        // 3. Generic setDataSource(context, uri) fallback for non-content schemes
+        if (!initialized && !videoUri.scheme.equals("content", ignoreCase = true)) {
+            initialized = runCatching {
+                created.setDataSource(appContext, videoUri)
+                true
+            }.getOrDefault(false)
+        }
+
         if (!initialized || isReleased) {
             runCatching { created.release() }
+            runCatching { openedPfd?.close() }
             return null
         }
 
@@ -441,29 +562,12 @@ class SeekThumbnailProvider(context: Context) {
         }
 
         sessionRetriever = created
+        sessionPfd = openedPfd
         sessionRetrieverUriKey = key
         return created
     }
 
-    private suspend fun extractWithTimeout(uri: Uri, bucketMs: Long): SeekFrameExtractOutcome {
-        if (isRemoteStreamUri(uri) || isReleased) return SeekFrameExtractOutcome.Unsupported
-        val deferred = scope.async(Dispatchers.IO) {
-            extractFrameBitmap(uri, bucketMs)
-        }
-        activeExtractionDeferred = deferred
-        return try {
-            withTimeoutOrNull(2500L) {
-                deferred.await()
-            } ?: SeekFrameExtractOutcome.Frame(null)
-        } finally {
-            runCatching { deferred.cancel() }
-            if (activeExtractionDeferred === deferred) {
-                activeExtractionDeferred = null
-            }
-        }
-    }
-
-    private fun extractFrameBitmap(videoUri: Uri, bucketMs: Long): SeekFrameExtractOutcome {
+    private fun extractFrameBitmap(videoUri: Uri, filePath: String?, bucketMs: Long): SeekFrameExtractOutcome {
         if (isReleased || videoUri.toString() != activeVideoKeyStr) {
             return SeekFrameExtractOutcome.Frame(null)
         }
@@ -472,32 +576,20 @@ class SeekThumbnailProvider(context: Context) {
                 if (isReleased || videoUri.toString() != activeVideoKeyStr) {
                     return@synchronized null
                 }
-                val retriever = ensureSessionRetrieverLocked(videoUri)
+                val retriever = ensureSessionRetrieverLocked(videoUri, filePath)
                     ?: return SeekFrameExtractOutcome.Unsupported
                 val isPortrait = activeVideoIsPortrait
                 val targetWidth = if (isPortrait) PORTRAIT_THUMB_WIDTH else LANDSCAPE_THUMB_WIDTH
                 val targetHeight = if (isPortrait) PORTRAIT_THUMB_HEIGHT else LANDSCAPE_THUMB_HEIGHT
                 val timeUs = bucketMs.coerceAtLeast(0L) * 1000L
-                val primaryScaled = runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                        retriever.getScaledFrameAtTime(
-                            timeUs,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                            targetWidth,
-                            targetHeight
-                        )
+
+                val decoded = extractCandidateFrame(retriever, timeUs, targetWidth, targetHeight)
+                    ?: if (timeUs == 0L) {
+                        extractCandidateFrame(retriever, 1_000_000L, targetWidth, targetHeight)
                     } else {
                         null
                     }
-                }.getOrNull()
-
-                primaryScaled ?: runCatching {
-                    val rawFrame = retriever.getFrameAtTime(
-                        timeUs,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                    ) ?: return@runCatching null
-                    scaleBitmapSafely(rawFrame, targetWidth, targetHeight)
-                }.getOrNull()
+                decoded
             }
 
             if (
@@ -518,20 +610,91 @@ class SeekThumbnailProvider(context: Context) {
                         }
                     }
                 }
-                SeekFrameExtractOutcome.Frame(finalBitmap.asImageBitmap())
+                SeekFrameExtractOutcome.Frame(finalBitmap)
             } else {
-                if (finalBitmap != null && !finalBitmap.isRecycled) {
-                    runCatching { finalBitmap.recycle() }
-                }
                 SeekFrameExtractOutcome.Frame(null)
             }
         } catch (_: Throwable) {
-            closeRetrieverSafely()
             SeekFrameExtractOutcome.Frame(null)
         }
     }
 
+    private fun extractCandidateFrame(
+        retriever: MediaMetadataRetriever,
+        timeUs: Long,
+        targetWidth: Int,
+        targetHeight: Int
+    ): Bitmap? {
+        // 1. Primary: fast scaled keyframe extraction (API 27+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            val scaledSync = try {
+                retriever.getScaledFrameAtTime(
+                    timeUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    targetWidth,
+                    targetHeight
+                )
+            } catch (_: Throwable) {
+                null
+            }
+            if (scaledSync != null && !scaledSync.isRecycled && scaledSync.width > 0 && scaledSync.height > 0) {
+                return toSoftwareBitmapIfNeeded(scaledSync)
+            }
+        }
+
+        // 2. Fallback 1: full sync keyframe + manual software scaling (for HDR/DV containers where getScaledFrameAtTime fails)
+        val rawSync = try {
+            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } catch (_: Throwable) {
+            null
+        }
+        if (rawSync != null && !rawSync.isRecycled && rawSync.width > 0 && rawSync.height > 0) {
+            return scaleBitmapSafely(toSoftwareBitmapIfNeeded(rawSync), targetWidth, targetHeight)
+        }
+
+        // 3. Fallback 2: OPTION_CLOSEST scaled/full decode for sparse keyframes or Cues-less MKV files
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            val scaledClosest = try {
+                retriever.getScaledFrameAtTime(
+                    timeUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST,
+                    targetWidth,
+                    targetHeight
+                )
+            } catch (_: Throwable) {
+                null
+            }
+            if (scaledClosest != null && !scaledClosest.isRecycled && scaledClosest.width > 0 && scaledClosest.height > 0) {
+                return toSoftwareBitmapIfNeeded(scaledClosest)
+            }
+        }
+
+        val rawClosest = try {
+            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+        } catch (_: Throwable) {
+            null
+        }
+        if (rawClosest != null && !rawClosest.isRecycled && rawClosest.width > 0 && rawClosest.height > 0) {
+            return scaleBitmapSafely(toSoftwareBitmapIfNeeded(rawClosest), targetWidth, targetHeight)
+        }
+
+        return null
+    }
+
+    private fun toSoftwareBitmapIfNeeded(bitmap: Bitmap): Bitmap {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bitmap.config == Bitmap.Config.HARDWARE) {
+            val copy = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+            if (copy != null) {
+                runCatching { bitmap.recycle() }
+                return copy
+            }
+        }
+        return bitmap
+    }
+
     companion object {
+        private const val BUCKET_DURATION_MS = 2000L
+        private const val SCRUB_DEBOUNCE_MS = 100L
         private const val PORTRAIT_THUMB_WIDTH = 180
         private const val PORTRAIT_THUMB_HEIGHT = 320
         private const val LANDSCAPE_THUMB_WIDTH = 320
@@ -782,21 +945,33 @@ internal fun SeekThumbnailFrameBox(
                 shape = thumbShape
             )
     ) {
-        if (previewBitmap != null) {
-            Image(
-                bitmap = previewBitmap,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                filterQuality = FilterQuality.Medium,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            Icon(
-                imageVector = Icons.Rounded.Movie,
-                contentDescription = null,
-                tint = Color.White.copy(alpha = 0.40f),
-                modifier = Modifier.size(28.dp)
-            )
+        Crossfade(
+            targetState = previewBitmap,
+            animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+            label = "seek_preview_frame_crossfade",
+            modifier = Modifier.fillMaxSize()
+        ) { frame ->
+            if (frame != null) {
+                Image(
+                    bitmap = frame,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    filterQuality = FilterQuality.Medium,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Movie,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.40f),
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+            }
         }
     }
 }

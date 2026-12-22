@@ -25,15 +25,19 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Cache-aware model for fast video thumbnail extraction across large 2GB+ 4K/60fps files,
+ * Cache-aware model for fast video thumbnail extraction across large 2GB+ 4K/60fps/10-bit HEVC MKV files,
  * portrait recordings, and custom folders.
  */
 data class VideoThumbnailKey(
@@ -56,7 +60,7 @@ data class VideoThumbnailKey(
         get() {
             val identity = filePath?.takeIf { it.isNotBlank() } ?: uri.toString()
             val idPart = if (videoId > 0L) "${videoId}_" else ""
-            return "${idPart}${identity}_${fileSizeBytes}_${dateModifiedSec}_v3"
+            return "${idPart}${identity}_${fileSizeBytes}_${dateModifiedSec}_v4"
         }
 }
 
@@ -67,10 +71,12 @@ data class ThumbnailFetchOutput(
 
 /**
  * Two-tier (Memory `LruCache` + persistent WebP/JPEG disk cache in `cacheDir/thumbnails`)
- * video thumbnail extractor optimized for large 2GB+ / 4K / 60fps files:
- * - Primary (API 29+): `ContentResolver.loadThumbnail(uri, Size(400, 225), cancellationSignal)`
- * - Fallback: `MediaMetadataRetriever.getScaledFrameAtTime(..., OPTION_CLOSEST_SYNC, w, h)`
- *   capped at `maxWidth = 400px`.
+ * video thumbnail extractor optimized for large 4K / 10-bit HEVC MKV files:
+ * - Primary: `MediaMetadataRetriever.getScaledFrameAtTime(..., OPTION_CLOSEST_SYNC, w, h)`
+ *   sampling multiple non-zero timestamps (10%, 20%, 35%, 30s) and rejecting black frames via luminance checks.
+ * - Fallback 1: `MediaMetadataRetriever` with `OPTION_CLOSEST` (exact decode) at non-zero timestamps.
+ * - Fallback 2: `ContentResolver.loadThumbnail` (API 29+) and `ThumbnailUtils.createVideoThumbnail`,
+ *   strictly luminance-validated so pitch-black thumbnails are never cached.
  * - Bounded 3-thread extraction pool prevents I/O thrashing during fast scrolling, with
  *   lifecycle-aware cancellation via `CancellationSignal`.
  */
@@ -81,9 +87,12 @@ object ThumbnailCacheManager {
     internal const val PORTRAIT_TARGET_HEIGHT = 400
     internal const val MAX_THUMBNAIL_WIDTH = 400
     private const val DISK_CACHE_DIR = "thumbnails"
-    private const val DEFAULT_SEEK_US = 3_000_000L
     private const val EXTRACTION_POOL_SIZE = 3
     private const val WEBP_QUALITY = 82
+    private const val MIN_AVERAGE_LUMINANCE = 12.0
+    private const val BRIGHT_PIXEL_THRESHOLD = 28.0
+    private const val MIN_BRIGHT_PIXEL_RATIO = 0.08
+    private const val MIN_PEAK_LUMINANCE = 18.0
 
     private val threadCounter = AtomicInteger(1)
     private val extractionDispatcher = Executors.newFixedThreadPool(EXTRACTION_POOL_SIZE) { runnable ->
@@ -95,6 +104,10 @@ object ThumbnailCacheManager {
 
     @Volatile
     private var sharedImageLoader: ImageLoader? = null
+
+    private val failedCacheKeys = ConcurrentHashMap.newKeySet<String>()
+    private val _refreshGeneration = MutableStateFlow(0)
+    val refreshGeneration: StateFlow<Int> = _refreshGeneration.asStateFlow()
 
     private val memoryCache: LruCache<String, Bitmap> by lazy {
         val maxKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
@@ -132,8 +145,26 @@ object ThumbnailCacheManager {
     }
 
     fun clearMemoryCache() {
+        failedCacheKeys.clear()
         memoryCache.evictAll()
         sharedImageLoader?.memoryCache?.clear()
+    }
+
+    /**
+     * Clears failed/missing thumbnail tracking and in-memory caches so pull-to-refresh
+     * cleanly re-triggers extraction for previously black or failed thumbnails while
+     * keeping valid disk-cached frames instantaneous.
+     */
+    fun invalidateFailedAndMemoryCache(context: Context? = null) {
+        failedCacheKeys.clear()
+        memoryCache.evictAll()
+        sharedImageLoader?.memoryCache?.clear()
+        // Trigger UI collectors to re-request thumbnails cleanly
+        _refreshGeneration.value = _refreshGeneration.value + 1
+        // Ensure disk directory exists if context provided
+        if (context != null) {
+            runCatching { getDiskCacheDir(context) }
+        }
     }
 
     fun getDiskCacheDir(context: Context): File {
@@ -199,6 +230,11 @@ object ThumbnailCacheManager {
     ): ThumbnailFetchOutput? {
         val cacheKey = key.stableDiskKey
 
+        // Avoid thrashing the bounded extractor pool during fast scrolling for already-failed keys
+        if (failedCacheKeys.contains(cacheKey)) {
+            return null
+        }
+
         // Stage 0a: Instant in-memory LruCache hit (no thread hop)
         memoryCache.get(cacheKey)?.let { cached ->
             if (!cached.isRecycled) {
@@ -220,9 +256,16 @@ object ThumbnailCacheManager {
                     BitmapFactory.decodeFile(candidate.absolutePath, diskDecodeOptions)
                 }.getOrNull()
                 if (decoded != null && !decoded.isRecycled) {
-                    memoryCache.put(cacheKey, decoded)
-                    decoded
+                    if (isBitmapMostlyBlack(decoded)) {
+                        runCatching { decoded.recycle() }
+                        runCatching { candidate.delete() }
+                        null
+                    } else {
+                        memoryCache.put(cacheKey, decoded)
+                        decoded
+                    }
                 } else {
+                    runCatching { candidate.delete() }
                     null
                 }
             }
@@ -245,16 +288,32 @@ object ThumbnailCacheManager {
             withContext(extractionDispatcher) {
                 currentCoroutineContext().ensureActive()
 
-                // Stage 1 (API 29+): Fast OS thumbnail loader with CancellationSignal
-                var frame = extractViaContentResolver(context, key, cancellationSignal)
+                // Stage 1 (Primary): MediaMetadataRetriever scaled sync keyframes at non-zero timestamps
+                var frame = extractViaMediaMetadataRetriever(
+                    context = context,
+                    key = key,
+                    option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    maxTimestamps = 4
+                )
 
-                // Stage 2: MediaMetadataRetriever scaled sync keyframe (max width 400px)
+                // Stage 2 (Fallback): MediaMetadataRetriever exact decode at non-zero timestamps
                 if (frame == null) {
                     currentCoroutineContext().ensureActive()
-                    frame = extractViaMediaMetadataRetriever(context, key)
+                    frame = extractViaMediaMetadataRetriever(
+                        context = context,
+                        key = key,
+                        option = MediaMetadataRetriever.OPTION_CLOSEST,
+                        maxTimestamps = 2
+                    )
                 }
 
-                // Stage 3: ThumbnailUtils fallback for edge-case containers / pre-API 29
+                // Stage 3 (Fallback, API 29+): ContentResolver.loadThumbnail strictly luminance-validated
+                if (frame == null) {
+                    currentCoroutineContext().ensureActive()
+                    frame = extractViaContentResolver(context, key, cancellationSignal)
+                }
+
+                // Stage 4 (Fallback): ThumbnailUtils strictly luminance-validated
                 if (frame == null) {
                     currentCoroutineContext().ensureActive()
                     frame = extractViaLegacyThumbnailFallback(context, key, cancellationSignal)
@@ -266,7 +325,8 @@ object ThumbnailCacheManager {
             cancelRegistration?.dispose()
         }
 
-        if (extracted != null && !extracted.isRecycled) {
+        if (extracted != null && !extracted.isRecycled && !isBitmapMostlyBlack(extracted)) {
+            failedCacheKeys.remove(cacheKey)
             memoryCache.put(cacheKey, extracted)
             if (diskFile != null) {
                 withContext(Dispatchers.IO) {
@@ -274,8 +334,13 @@ object ThumbnailCacheManager {
                 }
             }
             return ThumbnailFetchOutput(extracted, DataSource.DISK)
+        } else {
+            if (extracted != null && !extracted.isRecycled) {
+                runCatching { extracted.recycle() }
+            }
+            failedCacheKeys.add(cacheKey)
+            return null
         }
-        return null
     }
 
     private fun extractViaContentResolver(
@@ -293,17 +358,35 @@ object ThumbnailCacheManager {
             context.contentResolver.loadThumbnail(key.uri, targetSize, cancellationSignal)
         }.getOrNull() ?: return null
 
-        return scaleDownToMaxWidth(loaded)
+        return validateAndScaleThumbnail(loaded)
+    }
+
+    private fun buildCandidateTimestampsUs(durationMs: Long, maxCount: Int): List<Long> {
+        val raw = if (durationMs > 0L) {
+            val durUs = durationMs * 1000L
+            val t10 = (durUs / 10L).coerceAtMost(60_000_000L)
+                .coerceAtLeast(minOf(durUs / 4L, 10_000_000L))
+            val t20 = (durUs * 20L / 100L).coerceAtMost(180_000_000L)
+            val t35 = (durUs * 35L / 100L).coerceAtMost(300_000_000L)
+            val t30s = minOf(30_000_000L, (durUs / 2L).coerceAtLeast(1_000_000L))
+            listOf(t10, t20, t35, t30s)
+        } else {
+            listOf(30_000_000L, 60_000_000L, 10_000_000L, 3_000_000L)
+        }
+        return raw.filter { it > 0L }.distinct().take(maxCount)
     }
 
     private fun extractViaMediaMetadataRetriever(
         context: Context,
-        key: VideoThumbnailKey
+        key: VideoThumbnailKey,
+        option: Int,
+        maxTimestamps: Int
     ): Bitmap? {
         val retriever = MediaMetadataRetriever()
+        var pfd: android.os.ParcelFileDescriptor? = null
         return try {
             val localFile = key.filePath?.takeIf { it.isNotBlank() }?.let { File(it) }
-            val configured = if (localFile != null && localFile.exists() && localFile.canRead()) {
+            var configured = if (localFile != null && localFile.exists() && localFile.canRead()) {
                 runCatching {
                     retriever.setDataSource(localFile.absolutePath)
                     true
@@ -311,7 +394,21 @@ object ThumbnailCacheManager {
             } else {
                 false
             }
+            if (!configured && key.uri.scheme.equals("content", ignoreCase = true)) {
+                configured = runCatching {
+                    val opened = context.contentResolver.openFileDescriptor(key.uri, "r")
+                    if (opened != null) {
+                        pfd = opened
+                        retriever.setDataSource(opened.fileDescriptor)
+                        true
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
+            }
             if (!configured) {
+                runCatching { pfd?.close() }
+                pfd = null
                 retriever.setDataSource(context, key.uri)
             }
 
@@ -342,45 +439,45 @@ object ThumbnailCacheManager {
                 rotationDegrees = metaRotation
             )
 
-            // 10% of duration in microseconds (clamped to >= 1s), or 3s fallback
-            val targetTimeUs = if (resolvedDurationMs > 0L) {
-                (resolvedDurationMs * 100L).coerceAtLeast(1_000_000L)
-            } else {
-                DEFAULT_SEEK_US
+            // Sample multiple non-zero timestamps (never 0L) and reject black frames
+            val timestamps = buildCandidateTimestampsUs(resolvedDurationMs, maxTimestamps)
+            for (timeUs in timestamps) {
+                val candidate = extractScaledFrame(retriever, timeUs, option, targetWidth, targetHeight)
+                if (candidate != null) {
+                    return candidate
+                }
             }
-
-            extractScaledSyncFrame(retriever, targetTimeUs, targetWidth, targetHeight)
-                ?: extractScaledSyncFrame(retriever, 0L, targetWidth, targetHeight)
+            null
         } catch (_: Throwable) {
             null
         } finally {
             runCatching { retriever.release() }
+            runCatching { pfd?.close() }
         }
     }
 
-    private fun extractScaledSyncFrame(
+    private fun extractScaledFrame(
         retriever: MediaMetadataRetriever,
         timeUs: Long,
+        option: Int,
         targetWidth: Int,
         targetHeight: Int
     ): Bitmap? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             val scaled = runCatching {
-                retriever.getScaledFrameAtTime(
-                    timeUs,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    targetWidth,
-                    targetHeight
-                )
+                retriever.getScaledFrameAtTime(timeUs, option, targetWidth, targetHeight)
             }.getOrNull()
-            if (scaled != null) return scaleDownToMaxWidth(scaled)
+            if (scaled != null) {
+                val validated = validateAndScaleThumbnail(scaled)
+                if (validated != null) return validated
+            }
         }
 
         val raw = runCatching {
-            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            retriever.getFrameAtTime(timeUs, option)
         }.getOrNull() ?: return null
 
-        return scaleDownToMaxWidth(raw)
+        return validateAndScaleThumbnail(raw)
     }
 
     @Suppress("DEPRECATION")
@@ -410,7 +507,94 @@ object ThumbnailCacheManager {
             }.getOrNull()
         } ?: return null
 
-        return scaleDownToMaxWidth(fallbackBitmap)
+        return validateAndScaleThumbnail(fallbackBitmap)
+    }
+
+    private fun validateAndScaleThumbnail(bitmap: Bitmap): Bitmap? {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            if (!bitmap.isRecycled) runCatching { bitmap.recycle() }
+            return null
+        }
+        val softwareBitmap = toSoftwareBitmapIfNeeded(bitmap)
+        val scaled = scaleDownToMaxWidth(softwareBitmap)
+        return if (isBitmapMostlyBlack(scaled)) {
+            if (!scaled.isRecycled) runCatching { scaled.recycle() }
+            null
+        } else {
+            scaled
+        }
+    }
+
+    private fun toSoftwareBitmapIfNeeded(bitmap: Bitmap): Bitmap {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bitmap.config == Bitmap.Config.HARDWARE) {
+            val copy = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+            if (copy != null) {
+                runCatching { bitmap.recycle() }
+                return copy
+            }
+        }
+        return bitmap
+    }
+
+    /**
+     * Checks whether a thumbnail bitmap is solid black or near-black by sampling a grid
+     * inside the central 80% region (ignoring letterbox bars).
+     */
+    internal fun isBitmapMostlyBlack(bitmap: Bitmap): Boolean {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return true
+
+        var tempCopy: Bitmap? = null
+        val readable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bitmap.config == Bitmap.Config.HARDWARE) {
+            tempCopy = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+            tempCopy ?: return false
+        } else {
+            bitmap
+        }
+
+        return try {
+            val w = readable.width
+            val h = readable.height
+            val startX = (w * 0.10f).toInt().coerceIn(0, (w - 1).coerceAtLeast(0))
+            val endX = (w * 0.90f).toInt().coerceIn(startX, (w - 1).coerceAtLeast(0))
+            val startY = (h * 0.10f).toInt().coerceIn(0, (h - 1).coerceAtLeast(0))
+            val endY = (h * 0.90f).toInt().coerceIn(startY, (h - 1).coerceAtLeast(0))
+
+            val cols = 16
+            val rows = 10
+            var totalLum = 0.0
+            var maxLum = 0.0
+            var brightCount = 0
+            var sampleCount = 0
+
+            val xSpan = (endX - startX).coerceAtLeast(1)
+            val ySpan = (endY - startY).coerceAtLeast(1)
+
+            for (r in 0 until rows) {
+                val y = (startY + (r * ySpan) / (rows - 1).coerceAtLeast(1)).coerceIn(0, h - 1)
+                for (c in 0 until cols) {
+                    val x = (startX + (c * xSpan) / (cols - 1).coerceAtLeast(1)).coerceIn(0, w - 1)
+                    val pixel = readable.getPixel(x, y)
+                    val red = (pixel shr 16) and 0xFF
+                    val green = (pixel shr 8) and 0xFF
+                    val blue = pixel and 0xFF
+                    val lum = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+                    totalLum += lum
+                    if (lum > maxLum) maxLum = lum
+                    if (lum > BRIGHT_PIXEL_THRESHOLD) brightCount++
+                    sampleCount++
+                }
+            }
+            if (sampleCount == 0) return true
+            val avgLum = totalLum / sampleCount
+            val brightRatio = brightCount.toDouble() / sampleCount
+            maxLum < MIN_PEAK_LUMINANCE || (avgLum < MIN_AVERAGE_LUMINANCE && brightRatio < MIN_BRIGHT_PIXEL_RATIO)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            if (tempCopy != null && !tempCopy.isRecycled) {
+                runCatching { tempCopy.recycle() }
+            }
+        }
     }
 
     private fun scaleDownToMaxWidth(bitmap: Bitmap): Bitmap {

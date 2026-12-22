@@ -1045,8 +1045,8 @@ fun LiquidGlassBottomNavPill(
     val indicatorOffsetX by animateDpAsState(
         targetValue = tabSlotWidth * selectedTabIndex,
         animationSpec = spring(
-            dampingRatio = 0.78f,
-            stiffness = 380f
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMedium
         ),
         label = "TabIndicatorSlide"
     )

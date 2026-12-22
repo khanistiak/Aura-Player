@@ -66,43 +66,23 @@ data class VersionReleaseEntry(
  */
 val defaultFallbackNotes: List<ReleaseNote> = listOf(
     ReleaseNote(
-        title = "Two-Way Aura Share",
-        description = "Send and download Movies over Wi-Fi.",
+        title = "TV Subtitle Controls",
+        description = "Dedicated subtitle size and contrast panel for 10-foot viewing.",
         category = ReleaseChangeCategory.NEW
     ),
     ReleaseNote(
-        title = "Night Mode Audio",
-        description = "Clarify dialogue and soften loud peaks.",
-        category = ReleaseChangeCategory.NEW
-    ),
-    ReleaseNote(
-        title = "Stream History",
-        description = "Save, rename, and pin favorite stream links.",
-        category = ReleaseChangeCategory.NEW
-    ),
-    ReleaseNote(
-        title = "Instant File Moving",
-        description = "Zero-copy folder transfers in milliseconds.",
+        title = "Liquid Glass Motion",
+        description = "60/120fps tab pill glide, card transitions, press bounce, and seek ripples.",
         category = ReleaseChangeCategory.IMPROVED
     ),
     ReleaseNote(
-        title = "Crisp Seek Previews",
-        description = "Sharp thumbnails for 4K and vertical videos.",
+        title = "Seek Preview Thumbnails",
+        description = "Fast keyframe scrubbing previews for large H.265/HEVC and HDR/DV MKVs.",
         category = ReleaseChangeCategory.IMPROVED
     ),
     ReleaseNote(
-        title = "Faster Swipe-to-Seek",
-        description = "Expanded horizontal scrub range for movies.",
-        category = ReleaseChangeCategory.IMPROVED
-    ),
-    ReleaseNote(
-        title = "95% Watched Threshold",
-        description = "Accurate watched status and corner checkmark.",
-        category = ReleaseChangeCategory.FIXED
-    ),
-    ReleaseNote(
-        title = "Stale Frame Fix",
-        description = "Smooth scrubbing on 4K HEVC and vertical files.",
+        title = "4K MKV Thumbnails & Seeking",
+        description = "Reliable non-black frame extraction and stutter-free MKV seeking.",
         category = ReleaseChangeCategory.FIXED
     )
 )
@@ -251,7 +231,7 @@ class WhatsNewRepository(context: Context) {
 
         val currentRelease = VersionReleaseEntry(
             version = cleanCurrent,
-            headline = "Instant Landscape Launch & PiP Polish",
+            headline = "4K/HDR Scrubbing Previews & Fluid Motion",
             releaseDate = "December 2026",
             highlights = currentHighlights,
             isCurrent = true,
@@ -259,6 +239,17 @@ class WhatsNewRepository(context: Context) {
         )
 
         val pastReleases = listOf(
+            VersionReleaseEntry(
+                version = "3.0.6",
+                headline = "Instant Landscape Launch & PiP Polish",
+                releaseDate = "December 2026",
+                highlights = listOf(
+                    "Instant simultaneous splash logo and branding render on app launch.",
+                    "Adaptive 16:9 widescreen Android TV layout with D-Pad remote navigation.",
+                    "Clean categorized GitHub Markdown changelog parser and version history view."
+                ),
+                isCurrent = false
+            ),
             VersionReleaseEntry(
                 version = "3.0.5",
                 headline = "Fast 4K Seeking & Media Playback",
@@ -388,7 +379,7 @@ class WhatsNewRepository(context: Context) {
     }
 
     companion object {
-        const val FALLBACK_VERSION_NAME = "3.0.6"
+        const val FALLBACK_VERSION_NAME = "3.0.7"
         private const val PREFS_NAME = "aura_whats_new_prefs"
         const val KEY_LAST_SEEN_CHANGELOG_VERSION = "last_seen_changelog_version"
         private const val KEY_CACHED_NOTES_PREFIX = "cached_release_notes_v4_"

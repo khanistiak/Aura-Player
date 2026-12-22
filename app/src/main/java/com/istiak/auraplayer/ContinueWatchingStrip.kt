@@ -30,7 +30,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,6 +53,8 @@ import androidx.compose.ui.unit.sp
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.istiak.auraplayer.ui.components.AuraLiquidShimmerPlaceholder
+import com.istiak.auraplayer.ui.components.pressBounce
 import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 
@@ -151,6 +157,7 @@ private fun ContinueWatchingCard(
             .width(164.dp)
             .height(94.dp)
             .tvFocusHighlight(shape = cardShape, scaleOnFocus = 1.04f)
+            .pressBounce(interactionSource = cardInteractionSource, pressedScale = 0.96f)
             .shadow(
                 elevation = if (isDark) 6.dp else 8.dp,
                 shape = cardShape,
@@ -196,14 +203,27 @@ private fun ContinueWatchingCard(
                     fileSizeBytes = video.sizeBytes
                 )
             }
-            val imageRequest = remember(context, thumbnailKey) {
+            val thumbnailRefreshGen by ThumbnailCacheManager.refreshGeneration.collectAsState()
+            val imageRequest = remember(context, thumbnailKey, thumbnailRefreshGen) {
                 ImageRequest.Builder(context)
                     .data(thumbnailKey)
                     .size(400, 225)
-                    .memoryCacheKey(thumbnailKey.stableDiskKey)
+                    .memoryCacheKey("${thumbnailKey.stableDiskKey}_r$thumbnailRefreshGen")
                     .diskCacheKey(thumbnailKey.stableDiskKey)
                     .crossfade(200)
                     .build()
+            }
+            var isThumbLoading by remember(thumbnailKey, thumbnailRefreshGen) { mutableStateOf(true) }
+            AuraLiquidShimmerPlaceholder(
+                isDark = isDark,
+                animate = isThumbLoading
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Movie,
+                    contentDescription = null,
+                    tint = if (isDark) Color.White.copy(alpha = 0.28f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+                    modifier = Modifier.size(26.dp)
+                )
             }
             AsyncImage(
                 model = imageRequest,
@@ -211,6 +231,9 @@ private fun ContinueWatchingCard(
                 contentDescription = displayTitle,
                 contentScale = ContentScale.Crop,
                 filterQuality = FilterQuality.Medium,
+                onLoading = { isThumbLoading = true },
+                onSuccess = { isThumbLoading = false },
+                onError = { isThumbLoading = false },
                 modifier = Modifier.fillMaxSize()
             )
         } else {

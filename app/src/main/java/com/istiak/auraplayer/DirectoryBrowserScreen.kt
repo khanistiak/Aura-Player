@@ -110,10 +110,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import coil.ImageLoader
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.ui.composed
+import com.istiak.auraplayer.ui.components.AuraMotion
 import com.istiak.auraplayer.ui.components.ExpressivePullToRefreshBox
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
 import com.istiak.auraplayer.ui.components.recordFrostedBackdrop
 import com.istiak.auraplayer.ui.components.rememberScrollAwareGlassLayout
+import com.istiak.auraplayer.ui.components.rememberStaggeredEntryTracker
+import com.istiak.auraplayer.ui.components.staggeredFirstLoadEntry
 import com.istiak.auraplayer.ui.theme.DangerRed
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 import kotlinx.coroutines.Dispatchers
@@ -228,6 +238,27 @@ fun DirectoryBrowserScreen(
     val effectiveRefreshing = isRefreshing || internalRefreshing
 
     val cleanTreePath = currentTreePath.trim('/')
+    val folderRouteKey = when (settings.viewMode) {
+        LibraryViewMode.FOLDER -> "folder:${selectedFlatFolderPath ?: "__ROOT__"}"
+        LibraryViewMode.TREE -> "tree:${cleanTreePath.ifEmpty { "__ROOT__" }}"
+        LibraryViewMode.LIBRARY -> "library"
+    }
+    val homeStaggerTracker = rememberStaggeredEntryTracker(resetKey = folderRouteKey)
+    val folderTransitionProgress = remember { Animatable(1f) }
+    var lastFolderRouteKey by remember { mutableStateOf(folderRouteKey) }
+    LaunchedEffect(folderRouteKey) {
+        if (lastFolderRouteKey != folderRouteKey) {
+            lastFolderRouteKey = folderRouteKey
+            folderTransitionProgress.snapTo(0f)
+            folderTransitionProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = AuraMotion.CARD_OPEN_DURATION_MS,
+                    easing = FastOutSlowInEasing
+                )
+            )
+        }
+    }
     val canNavigateBackInBrowser = !isMultiSelectMode &&
         ((isTreeMode && cleanTreePath.isNotEmpty()) ||
             (isFolderMode && selectedFlatFolderPath != null))
@@ -457,6 +488,7 @@ fun DirectoryBrowserScreen(
             isRefreshing = effectiveRefreshing,
             onRefresh = {
                 internalRefreshing = true
+                ThumbnailCacheManager.invalidateFailedAndMemoryCache(context.applicationContext)
                 onRefresh()
                 coroutineScope.launch {
                     val scanned = withContext(Dispatchers.IO) {
@@ -556,6 +588,15 @@ fun DirectoryBrowserScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .keepTabMountedVisibility(isVisible = isHomeTabActive)
+                        .graphicsLayer {
+                            val p = folderTransitionProgress.value
+                            if (p < 1f) {
+                                val scale = 0.965f + (0.035f * p)
+                                scaleX = scale
+                                scaleY = scale
+                                alpha *= (0.35f + 0.65f * p)
+                            }
+                        }
                         .testTag("home_tab_container")
                 ) {
                     when (settings.viewMode) {
@@ -837,11 +878,11 @@ fun DirectoryBrowserScreen(
                                     FilteredEmptyNotice()
                                 }
                             }
-                            items(
+                            itemsIndexed(
                                 items = filteredFlatFolders,
-                                key = { it.path },
-                                contentType = { "folder_item" }
-                            ) { folder ->
+                                key = { _, it -> it.path },
+                                contentType = { _, _ -> "folder_item" }
+                            ) { index, folder ->
                                 val isFolderSelected = folder.videos.isNotEmpty() &&
                                     folder.videos.all { it.id in selectedIds }
                                 val onClickCallback = remember(folder, isMultiSelectMode, onToggleFolderSelection, onSelectFlatFolder) {
@@ -869,14 +910,23 @@ fun DirectoryBrowserScreen(
                                         )
                                     }
                                 }
-                                FlatFolderGridItem(
-                                    folder = folder,
-                                    unwatchedCount = unwatchedCount,
-                                    showFullNames = settings.showFullNames,
-                                    isSelected = isFolderSelected,
-                                    onClick = onClickCallback,
-                                    onLongPress = onLongPressCallback
-                                )
+                                Box(
+                                    modifier = Modifier.staggeredFirstLoadEntry(
+                                        itemKey = "flat_grid_${folder.path}",
+                                        index = index,
+                                        tracker = homeStaggerTracker,
+                                        isListAtTop = homeGridState.firstVisibleItemIndex == 0
+                                    )
+                                ) {
+                                    FlatFolderGridItem(
+                                        folder = folder,
+                                        unwatchedCount = unwatchedCount,
+                                        showFullNames = settings.showFullNames,
+                                        isSelected = isFolderSelected,
+                                        onClick = onClickCallback,
+                                        onLongPress = onLongPressCallback
+                                    )
+                                }
                             }
                         }
                     } else {
@@ -916,11 +966,11 @@ fun DirectoryBrowserScreen(
                                     FilteredEmptyNotice()
                                 }
                             }
-                            items(
+                            itemsIndexed(
                                 items = filteredFlatFolders,
-                                key = { it.path },
-                                contentType = { "folder_item" }
-                            ) { folder ->
+                                key = { _, it -> it.path },
+                                contentType = { _, _ -> "folder_item" }
+                            ) { index, folder ->
                                 val isFolderSelected = folder.videos.isNotEmpty() &&
                                     folder.videos.all { it.id in selectedIds }
                                 val onClickCallback = remember(folder, isMultiSelectMode, onToggleFolderSelection, onSelectFlatFolder) {
@@ -938,7 +988,14 @@ fun DirectoryBrowserScreen(
                                     isSelected = isFolderSelected,
                                     onClick = onClickCallback,
                                     onLongPress = onLongPressCallback,
-                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                    modifier = Modifier
+                                        .padding(horizontal = 16.dp)
+                                        .staggeredFirstLoadEntry(
+                                            itemKey = "flat_row_${folder.path}",
+                                            index = index,
+                                            tracker = homeStaggerTracker,
+                                            isListAtTop = homeListState.firstVisibleItemIndex == 0
+                                        )
                                 )
                             }
                         }
@@ -1023,11 +1080,11 @@ fun DirectoryBrowserScreen(
                                 }
                             }
 
-                            items(
+                            itemsIndexed(
                                 items = subFolders,
-                                key = { "folder_${it.fullPath}" },
-                                contentType = { "folder_item" }
-                            ) { node ->
+                                key = { _, it -> "folder_${it.fullPath}" },
+                                contentType = { _, _ -> "folder_item" }
+                            ) { index, node ->
                                 val isFolderSelected = node.allRecursiveVideos.isNotEmpty() &&
                                     node.allRecursiveVideos.all { it.id in selectedIds }
                                 val onClickCallback = remember(node, isMultiSelectMode, onToggleFolderSelection, onNavigateToTreePath) {
@@ -1039,13 +1096,22 @@ fun DirectoryBrowserScreen(
                                 val onLongPressCallback = remember(node, onToggleFolderSelection) {
                                     { onToggleFolderSelection(node.allRecursiveVideos) }
                                 }
-                                DirectoryFolderGridItem(
-                                    node = node,
-                                    settings = settings,
-                                    isSelected = isFolderSelected,
-                                    onClick = onClickCallback,
-                                    onLongPress = onLongPressCallback
-                                )
+                                Box(
+                                    modifier = Modifier.staggeredFirstLoadEntry(
+                                        itemKey = "tree_grid_${node.fullPath}",
+                                        index = index,
+                                        tracker = homeStaggerTracker,
+                                        isListAtTop = homeGridState.firstVisibleItemIndex == 0
+                                    )
+                                ) {
+                                    DirectoryFolderGridItem(
+                                        node = node,
+                                        settings = settings,
+                                        isSelected = isFolderSelected,
+                                        onClick = onClickCallback,
+                                        onLongPress = onLongPressCallback
+                                    )
+                                }
                             }
 
                             if (!isAtRoot && directVideos.isNotEmpty()) {
@@ -1208,11 +1274,11 @@ fun DirectoryBrowserScreen(
                                 }
                             }
 
-                            items(
+                            itemsIndexed(
                                 items = subFolders,
-                                key = { "folder_${it.fullPath}" },
-                                contentType = { "folder_item" }
-                            ) { node ->
+                                key = { _, it -> "folder_${it.fullPath}" },
+                                contentType = { _, _ -> "folder_item" }
+                            ) { index, node ->
                                 val isFolderSelected = node.allRecursiveVideos.isNotEmpty() &&
                                     node.allRecursiveVideos.all { it.id in selectedIds }
                                 val onClickCallback = remember(node, isMultiSelectMode, onToggleFolderSelection, onNavigateToTreePath) {
@@ -1230,7 +1296,14 @@ fun DirectoryBrowserScreen(
                                     isSelected = isFolderSelected,
                                     onClick = onClickCallback,
                                     onLongPress = onLongPressCallback,
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                                    modifier = Modifier
+                                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                                        .staggeredFirstLoadEntry(
+                                            itemKey = "tree_row_${node.fullPath}",
+                                            index = index,
+                                            tracker = homeStaggerTracker,
+                                            isListAtTop = homeListState.firstVisibleItemIndex == 0
+                                        )
                                 )
                             }
 
@@ -1839,30 +1912,41 @@ fun VideoCodecInfoDialog(
     )
 }
 
-private fun Modifier.keepTabMountedVisibility(isVisible: Boolean): Modifier = this
-    .zIndex(if (isVisible) 1f else 0f)
-    .graphicsLayer {
-        alpha = if (isVisible) 1f else 0f
-    }
-    .drawWithContent {
-        if (isVisible) {
-            drawContent()
+private fun Modifier.keepTabMountedVisibility(isVisible: Boolean): Modifier = composed {
+    val animatedAlpha by animateFloatAsState(
+        targetValue = if (isVisible) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = AuraMotion.TAB_CROSSFADE_DURATION_MS,
+            easing = FastOutSlowInEasing
+        ),
+        label = "tab_mounted_alpha"
+    )
+    val shouldDraw = isVisible || animatedAlpha > 0.01f
+    this
+        .zIndex(if (isVisible) 1f else 0f)
+        .graphicsLayer {
+            alpha = animatedAlpha
         }
-    }
-    .then(
-        if (!isVisible) {
-            Modifier
-                .clearAndSetSemantics { }
-                .pointerInput(Unit) {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent(PointerEventPass.Initial)
-                            event.changes.forEach { it.consume() }
+        .drawWithContent {
+            if (shouldDraw) {
+                drawContent()
+            }
+        }
+        .then(
+            if (!isVisible) {
+                Modifier
+                    .clearAndSetSemantics { }
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                event.changes.forEach { it.consume() }
+                            }
                         }
                     }
-                }
-        } else {
-            Modifier
-        }
-    )
+            } else {
+                Modifier
+            }
+        )
+}
 

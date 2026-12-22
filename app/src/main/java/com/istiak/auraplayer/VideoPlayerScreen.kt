@@ -47,7 +47,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.annotation.RequiresApi
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -59,11 +61,14 @@ import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.material3.ripple
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -221,6 +226,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import com.istiak.auraplayer.ui.components.pressBounce
 import com.istiak.auraplayer.ui.components.requestKeyboardModeSafely
 import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import androidx.compose.ui.text.TextStyle
@@ -253,6 +259,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Metadata
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
@@ -265,8 +272,11 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.metadata.id3.ChapterFrame
 import androidx.media3.extractor.metadata.id3.TextInformationFrame
+import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -504,6 +514,13 @@ fun VideoPlayerScreen(
         mutableStateOf(activeDecoderMode != DecoderPriority.HW)
     }
     var preservedReloadPositionMs by remember { mutableLongStateOf(-1L) }
+    var disableMatroskaCuesFallback by remember(currentVideo.id, currentVideo.uri) { mutableStateOf(false) }
+    var hasAttemptedSeekSnapRecovery by remember(currentVideo.id, currentVideo.uri) { mutableStateOf(false) }
+    var hasAttemptedSwDecoderRecovery by remember(currentVideo.id, currentVideo.uri) { mutableStateOf(false) }
+    val isLargeOrMkvVideo = remember(currentVideo.sizeBytes, currentVideo.displayName) {
+        currentVideo.sizeBytes >= 1_500_000_000L ||
+            currentVideo.displayName.endsWith(".mkv", ignoreCase = true)
+    }
 
     val liveSubtitleSyncOffsetMs = remember { AtomicLong(0L) }
     val embeddedCueCache = remember { EmbeddedSubtitleCueCache() }
@@ -512,7 +529,7 @@ fun VideoPlayerScreen(
     val pendingEmbeddedCueNotify = remember { AtomicBoolean(false) }
 
     // Configure SyncOffsetRenderersFactory (DefaultRenderersFactory + live TextRenderer sync) + FFmpeg audio extension + AudioAttributes + AudioFocus
-    val exoPlayer = remember(activeDecoderMode) {
+    val exoPlayer = remember(activeDecoderMode, disableMatroskaCuesFallback) {
         val extensionMode = when {
             activeDecoderMode == DecoderPriority.HW && !useSwAudioDecoder ->
                 DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
@@ -537,6 +554,14 @@ fun VideoPlayerScreen(
             setEnableDecoderFallback(true)
             setExtensionRendererMode(extensionMode)
         }
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .apply {
+                if (disableMatroskaCuesFallback) {
+                    setMatroskaExtractorFlags(MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES)
+                }
+            }
+        val mediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 15_000, // minBufferMs
@@ -544,6 +569,7 @@ fun VideoPlayerScreen(
                 1_500,  // bufferForPlaybackMs
                 2_500   // bufferForPlaybackAfterRebufferMs
             )
+            .setBackBuffer(15_000, true)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
         val audioAttributes = AudioAttributes.Builder()
@@ -553,6 +579,7 @@ fun VideoPlayerScreen(
 
         val seekIncrementMs = (settings.doubleTapSeekSeconds * 1000L).coerceAtLeast(5000L)
         ExoPlayer.Builder(context, renderersFactory)
+            .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
@@ -575,9 +602,11 @@ fun VideoPlayerScreen(
     var currentPositionMs by remember { mutableLongStateOf(0L) }
     var pendingSeekPositionMs by remember(currentVideo.id) { mutableStateOf<Long?>(null) }
     var pendingSeekTimestampMs by remember(currentVideo.id) { mutableLongStateOf(0L) }
+    var isSeekSettling by remember(currentVideo.id) { mutableStateOf(false) }
     var isHorizontalSwipeScrubbing by remember { mutableStateOf(false) }
     var isSeekbarScrubbing by remember { mutableStateOf(false) }
     val isScrubbing = isHorizontalSwipeScrubbing || isSeekbarScrubbing
+    val isUserSeeking = isScrubbing || isSeekSettling
     var scrubPositionMs by remember { mutableLongStateOf(0L) }
     var lastLiveScrubSeekMs by remember { mutableLongStateOf(0L) }
     var isExoBuffering by remember { mutableStateOf(false) }
@@ -589,13 +618,15 @@ fun VideoPlayerScreen(
     LaunchedEffect(
         seekThumbnailProvider,
         currentVideo.uri,
+        currentVideo.filePath,
         currentVideo.width,
         currentVideo.height,
         currentVideo.rotationDegrees
     ) {
         seekThumbnailProvider.setVideoUri(
             videoUri = currentVideo.uri,
-            initialIsPortrait = currentVideo.isPortraitVideo
+            initialIsPortrait = currentVideo.isPortraitVideo,
+            filePath = currentVideo.filePath
         )
     }
     var hasScrubbedInSession by remember(currentVideo.uri) { mutableStateOf(false) }
@@ -954,6 +985,36 @@ fun VideoPlayerScreen(
         }
     }
 
+    var seekRippleState by remember { mutableStateOf<SeekRippleOverlayState?>(null) }
+    var lastSeekRipple by remember { mutableStateOf<SeekRippleOverlayState?>(null) }
+    var seekRippleTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(seekRippleTick) {
+        if (seekRippleTick > 0) {
+            delay(700L)
+            seekRippleState = null
+        }
+    }
+
+    fun triggerSeekRipple(isForward: Boolean, deltaSeconds: Int) {
+        val safeDelta = deltaSeconds.coerceAtLeast(1)
+        val current = seekRippleState
+        val accumulated = if (current != null && current.isForward == isForward) {
+            current.seconds + safeDelta
+        } else {
+            safeDelta
+        }
+        val nextTick = seekRippleTick + 1
+        val nextState = SeekRippleOverlayState(
+            isForward = isForward,
+            seconds = accumulated,
+            triggerTick = nextTick
+        )
+        seekRippleTick = nextTick
+        seekRippleState = nextState
+        lastSeekRipple = nextState
+    }
+
     fun showCenterToast(message: String) {
         val toast = CenterBannerState.Toast(message)
         centerBanner = toast
@@ -1027,12 +1088,22 @@ fun VideoPlayerScreen(
     val latestChapterMarkers by rememberUpdatedState(chapterMarkers)
     val latestCombinedRawChapters by rememberUpdatedState(combinedRawChapters)
     val latestOnSaveBrightnessPreference by rememberUpdatedState(onSaveBrightnessPreference)
+    val latestIsLargeOrMkvVideo by rememberUpdatedState(isLargeOrMkvVideo)
 
     fun performSeek(targetMs: Long, useExactSeek: Boolean = false) {
-        val maxDuration = exoPlayer.duration.takeIf { it > 0L } ?: durationMs.coerceAtLeast(1000L)
-        val clamped = targetMs.coerceIn(0L, maxDuration)
+        val knownMaxDuration = maxOf(
+            exoPlayer.duration.takeIf { it > 0L } ?: 0L,
+            durationMs.takeIf { it > 0L } ?: 0L,
+            currentVideo.durationMs.takeIf { it > 0L } ?: 0L
+        )
+        val clamped = if (knownMaxDuration > 0L) {
+            targetMs.coerceIn(0L, knownMaxDuration)
+        } else {
+            targetMs.coerceAtLeast(0L)
+        }
         pendingSeekPositionMs = clamped
         pendingSeekTimestampMs = System.currentTimeMillis()
+        isSeekSettling = true
         currentPositionMs = clamped
         exoPlayer.setSeekParameters(
             if (useExactSeek) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC
@@ -1042,11 +1113,21 @@ fun VideoPlayerScreen(
     }
 
     fun maybePerformDebouncedScrubSeek(targetMs: Long) {
+        // Avoid flooding MatroskaExtractor & hardware HEVC decoders with overlapping seeks while dragging large/MKV files
+        if (isLargeOrMkvVideo) return
         val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastLiveScrubSeekMs >= 125L) {
+        if (now - lastLiveScrubSeekMs >= 400L) {
             lastLiveScrubSeekMs = now
-            val maxDuration = exoPlayer.duration.takeIf { it > 0L } ?: durationMs.coerceAtLeast(1000L)
-            val clamped = targetMs.coerceIn(0L, maxDuration)
+            val knownMaxDuration = maxOf(
+                exoPlayer.duration.takeIf { it > 0L } ?: 0L,
+                durationMs.takeIf { it > 0L } ?: 0L,
+                currentVideo.durationMs.takeIf { it > 0L } ?: 0L
+            )
+            val clamped = if (knownMaxDuration > 0L) {
+                targetMs.coerceIn(0L, knownMaxDuration)
+            } else {
+                targetMs.coerceAtLeast(0L)
+            }
             exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
             exoPlayer.seekTo(clamped)
         }
@@ -1280,7 +1361,7 @@ fun VideoPlayerScreen(
         val nextPos = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, maxDuration)
         performSeek(nextPos)
         val seconds = (deltaMs / 1000L).toInt()
-        showCenterToast(if (seconds >= 0) "+${seconds}s" else "${seconds}s")
+        triggerSeekRipple(isForward = seconds >= 0, deltaSeconds = kotlin.math.abs(seconds).coerceAtLeast(1))
         isControlsVisible = true
         lastInteractionTick++
     }
@@ -1582,8 +1663,8 @@ fun VideoPlayerScreen(
 
     var lastLoadedVideoUri by remember { mutableStateOf<Uri?>(null) }
 
-    // Load media item and restore smart per-video memory when currentVideo or activeDecoderMode changes
-    LaunchedEffect(currentVideo.uri, activeDecoderMode) {
+    // Load media item and restore smart per-video memory when currentVideo, activeDecoderMode, or MKV fallback changes
+    LaunchedEffect(currentVideo.uri, activeDecoderMode, disableMatroskaCuesFallback) {
         val isNewVideo = lastLoadedVideoUri != currentVideo.uri
         lastLoadedVideoUri = currentVideo.uri
         if (isNewVideo) {
@@ -1692,6 +1773,7 @@ fun VideoPlayerScreen(
         }
         durationMs = effectiveDuration
         pendingSeekPositionMs = null
+        isSeekSettling = false
 
         when {
             preservedReloadPositionMs >= 0L -> {
@@ -2123,6 +2205,57 @@ fun VideoPlayerScreen(
 
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                    reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+                ) {
+                    val target = pendingSeekPositionMs
+                    if (target != null) {
+                        val landedPos = newPosition.positionMs.coerceAtLeast(0L)
+                        if (landedPos < 1_000L && target > 5_000L) {
+                            if (latestIsLargeOrMkvVideo && !disableMatroskaCuesFallback && !hasAttemptedSeekSnapRecovery) {
+                                hasAttemptedSeekSnapRecovery = true
+                                preservedReloadPositionMs = target
+                                disableMatroskaCuesFallback = true
+                            }
+                            return
+                        }
+                        pendingSeekPositionMs = null
+                        isSeekSettling = false
+                        if (!isScrubbing) {
+                            currentPositionMs = landedPos
+                        }
+                    }
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val recoveryPos = (pendingSeekPositionMs
+                    ?: currentPositionMs.takeIf { it > 0L }
+                    ?: exoPlayer.currentPosition)
+                    .coerceAtLeast(0L)
+                val isDecoderError = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+                if (latestIsLargeOrMkvVideo && !isDecoderError && !disableMatroskaCuesFallback && !hasAttemptedSeekSnapRecovery) {
+                    hasAttemptedSeekSnapRecovery = true
+                    preservedReloadPositionMs = recoveryPos
+                    disableMatroskaCuesFallback = true
+                } else if (isDecoderError && activeDecoderMode != DecoderPriority.SW && !hasAttemptedSwDecoderRecovery) {
+                    hasAttemptedSwDecoderRecovery = true
+                    preservedReloadPositionMs = recoveryPos
+                    activeDecoderMode = DecoderPriority.SW
+                } else {
+                    pendingSeekPositionMs = null
+                    isSeekSettling = false
+                }
+            }
+
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
                 if (!playing &&
@@ -2298,6 +2431,19 @@ fun VideoPlayerScreen(
                     chapters = buildVideoChapters(exoPlayer.mediaMetadata, durationMs, latestCombinedRawChapters)
                 }
                 if (playbackState == Player.STATE_READY) {
+                    val pendingTarget = pendingSeekPositionMs
+                    if (pendingTarget != null) {
+                        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        val elapsed = System.currentTimeMillis() - pendingSeekTimestampMs
+                        val snappedBackToZero = pos < 1_000L && pendingTarget > 5_000L
+                        if (!snappedBackToZero && (abs(pos - pendingTarget) <= 2_500L || elapsed >= 800L)) {
+                            pendingSeekPositionMs = null
+                            isSeekSettling = false
+                            if (!isScrubbing) {
+                                currentPositionMs = pos
+                            }
+                        }
+                    }
                     val currentTracks = exoPlayer.currentTracks
                     val audioGroup = currentTracks.groups.getOrNull(selectedAudioGroupIdx)
                     if (selectedAudioGroupIdx >= 0 && selectedAudioTrackIdx >= 0 && audioGroup != null && selectedAudioTrackIdx in 0 until audioGroup.length) {
@@ -2392,10 +2538,11 @@ fun VideoPlayerScreen(
         isTemporary2xActive,
         isControlsVisible,
         settings.showSeekbarWhenControlsHidden,
-        isScrubbing
+        isScrubbing,
+        isSeekSettling
     ) {
         val seekbarVisible = isControlsVisible || settings.showSeekbarWhenControlsHidden
-        if (!isPlaying || !seekbarVisible || isScrubbing) return@LaunchedEffect
+        if (!isPlaying || !seekbarVisible || isUserSeeking) return@LaunchedEffect
 
         var anchorExoPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
         var anchorRealtimeMs = SystemClock.elapsedRealtime()
@@ -2406,10 +2553,10 @@ fun VideoPlayerScreen(
                 if (elapsedMs >= 500L) {
                     anchorExoPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                     anchorRealtimeMs = nowRealtimeMs
-                    if (pendingSeekPositionMs == null && !isScrubbing) {
+                    if (pendingSeekPositionMs == null && !isUserSeeking) {
                         currentPositionMs = anchorExoPosMs
                     }
-                } else if (pendingSeekPositionMs == null && !isScrubbing) {
+                } else if (pendingSeekPositionMs == null && !isUserSeeking) {
                     val activeSpeed = if (isTemporary2xActive) {
                         settings.holdForSpeedMultiplier.coerceIn(0.5f, 4.0f)
                     } else {
@@ -2431,18 +2578,31 @@ fun VideoPlayerScreen(
             val pendingTarget = pendingSeekPositionMs
             if (pendingTarget != null) {
                 val elapsedSinceSeek = System.currentTimeMillis() - pendingSeekTimestampMs
-                val landedOnKeyframe = exoPlayer.playbackState == Player.STATE_READY &&
+                val snappedBackToZero = pos < 1_000L && pendingTarget > 5_000L
+                val settledNearTarget = !snappedBackToZero && abs(pos - pendingTarget) <= 1_500L
+                val readyAfterSettling = !snappedBackToZero &&
+                    exoPlayer.playbackState == Player.STATE_READY &&
                     !exoPlayer.isLoading &&
-                    elapsedSinceSeek >= 350L
-                if (abs(pos - pendingTarget) <= 500L || landedOnKeyframe || elapsedSinceSeek >= 2000L) {
+                    elapsedSinceSeek >= 1_200L
+                if (snappedBackToZero &&
+                    elapsedSinceSeek >= 1_500L &&
+                    latestIsLargeOrMkvVideo &&
+                    !disableMatroskaCuesFallback &&
+                    !hasAttemptedSeekSnapRecovery
+                ) {
+                    hasAttemptedSeekSnapRecovery = true
+                    preservedReloadPositionMs = pendingTarget
+                    disableMatroskaCuesFallback = true
+                } else if (settledNearTarget || readyAfterSettling || elapsedSinceSeek >= 4_500L) {
                     pendingSeekPositionMs = null
+                    isSeekSettling = false
                     if (!isScrubbing) {
                         currentPositionMs = pos
                     }
                 } else if (!isScrubbing) {
                     currentPositionMs = pendingTarget
                 }
-            } else if (!isScrubbing) {
+            } else if (!isUserSeeking) {
                 currentPositionMs = pos
             }
             if (exoPlayer.duration > 0 && exoPlayer.duration != durationMs) {
@@ -2926,8 +3086,9 @@ fun VideoPlayerScreen(
                                     (exoPlayer.currentPosition - seekDeltaMs).coerceAtLeast(0L)
                                 }
                                 performSeek(nextPos)
-                                showCenterToast(
-                                    if (isRightZone) "+${settings.doubleTapSeekSeconds}s" else "-${settings.doubleTapSeekSeconds}s"
+                                triggerSeekRipple(
+                                    isForward = isRightZone,
+                                    deltaSeconds = settings.doubleTapSeekSeconds
                                 )
                             }
                             "Play/Pause" -> {
@@ -2977,7 +3138,11 @@ fun VideoPlayerScreen(
                         var gestureType = ActiveGestureType.NONE
                         var totalDx = 0f
                         var totalDy = 0f
-                        val scrubStartPosMs = exoPlayer.currentPosition
+                        val scrubStartPosMs = if (isUserSeeking) {
+                            pendingSeekPositionMs ?: scrubPositionMs
+                        } else {
+                            exoPlayer.currentPosition.coerceAtLeast(0L)
+                        }
                         var targetScrubMs = scrubStartPosMs
                         var movedSignificantly = false
                         var triggeredLongPress2x = false
@@ -3099,7 +3264,13 @@ fun VideoPlayerScreen(
                                                 val baseScrubRangeMs = minOf(durationMs, 150_000L).coerceAtLeast(10_000L)
                                                 val normalizedDx = (totalDx / widthPx.coerceAtLeast(1f))
                                                 val deltaMs = (normalizedDx * baseScrubRangeMs * sensitivityScale).toLong()
-                                                targetScrubMs = (scrubStartPosMs + deltaMs).coerceIn(0L, durationMs)
+                                                val knownMax = maxOf(
+                                                    exoPlayer.duration.takeIf { it > 0L } ?: 0L,
+                                                    durationMs.takeIf { it > 0L } ?: 0L,
+                                                    currentVideo.durationMs.takeIf { it > 0L } ?: 0L,
+                                                    1000L
+                                                )
+                                                targetScrubMs = (scrubStartPosMs + deltaMs).coerceIn(0L, knownMax)
                                                 scrubPositionMs = targetScrubMs
                                                 maybePerformDebouncedScrubSeek(targetScrubMs)
                                                 val activeChapter = findChapterForPosition(chapters, targetScrubMs)
@@ -3429,6 +3600,22 @@ fun VideoPlayerScreen(
             }
         }
 
+        // Crisp circular ripple + animated double-chevron overlay on double-tap / D-Pad seek
+        val activeSeekRipple = seekRippleState
+        val renderedSeekRipple = activeSeekRipple ?: lastSeekRipple
+        AnimatedVisibility(
+            visible = !isInPipMode && activeSeekRipple != null,
+            enter = fadeIn(tween(120, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(220, easing = FastOutSlowInEasing)),
+            modifier = Modifier
+                .align(if (renderedSeekRipple?.isForward == true) Alignment.CenterEnd else Alignment.CenterStart)
+                .zIndex(16f)
+        ) {
+            renderedSeekRipple?.let { rippleState ->
+                DoubleTapSeekRippleOverlay(state = rippleState)
+            }
+        }
+
         // Auto-Fading Liquid Glass Viewport Mini-Map in top-right below status bar
         AnimatedVisibility(
             visible = !isInPipMode && !isScreenLocked && animatedZoomScale > 1.05f && showZoomMiniMap,
@@ -3649,6 +3836,16 @@ fun VideoPlayerScreen(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
+                        .animateEnterExit(
+                            enter = slideInVertically(
+                                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                                initialOffsetY = { -it / 5 }
+                            ),
+                            exit = slideOutVertically(
+                                animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+                                targetOffsetY = { -it / 6 }
+                            )
+                        )
                         .graphicsLayer { alpha = topHudAlpha }
                         .background(
                             Brush.verticalGradient(
@@ -4222,6 +4419,16 @@ fun VideoPlayerScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
+                        .animateEnterExit(
+                            enter = slideInVertically(
+                                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                                initialOffsetY = { it / 5 }
+                            ),
+                            exit = slideOutVertically(
+                                animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+                                targetOffsetY = { it / 6 }
+                            )
+                        )
                         .zIndex(2f)
                         .background(
                             Brush.verticalGradient(
@@ -4441,24 +4648,43 @@ fun VideoPlayerScreen(
                                     )
                                 }
 
+                                val portraitPlayInteraction = remember { MutableInteractionSource() }
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
                                         .size(56.dp)
                                         .focusRequester(playPauseFocusRequester)
                                         .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f)
+                                        .pressBounce(portraitPlayInteraction, pressedScale = 0.94f)
                                         .clip(CircleShape)
                                         .background(PlayerHudGlassBg)
                                         .border(1.dp, PlayerHudGlassBorder, CircleShape)
-                                        .clickable(onClick = onPlayPauseClick)
+                                        .clickable(
+                                            interactionSource = portraitPlayInteraction,
+                                            indication = ripple(),
+                                            onClick = onPlayPauseClick
+                                        )
                                         .testTag("play_pause_button")
                                 ) {
-                                    Icon(
-                                        imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                        contentDescription = if (isPlaying) "Pause" else "Play",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(34.dp)
-                                    )
+                                    AnimatedContent(
+                                        targetState = isPlaying,
+                                        transitionSpec = {
+                                            (fadeIn(tween(140, easing = FastOutSlowInEasing)) +
+                                                scaleIn(initialScale = 0.72f, animationSpec = tween(160, easing = FastOutSlowInEasing)))
+                                                .togetherWith(
+                                                    fadeOut(tween(110, easing = FastOutSlowInEasing)) +
+                                                        scaleOut(targetScale = 0.72f, animationSpec = tween(110, easing = FastOutSlowInEasing))
+                                                )
+                                        },
+                                        label = "play_pause_morph_portrait"
+                                    ) { playing ->
+                                        Icon(
+                                            imageVector = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                            contentDescription = if (playing) "Pause" else "Play",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(34.dp)
+                                        )
+                                    }
                                 }
 
                                 IconButton(
@@ -4627,24 +4853,43 @@ fun VideoPlayerScreen(
                                     )
                                 }
 
+                                val landscapePlayInteraction = remember { MutableInteractionSource() }
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
                                         .size(56.dp)
                                         .focusRequester(playPauseFocusRequester)
                                         .tvFocusHighlight(shape = CircleShape, scaleOnFocus = 1.08f)
+                                        .pressBounce(landscapePlayInteraction, pressedScale = 0.94f)
                                         .clip(CircleShape)
                                         .background(PlayerHudGlassBg)
                                         .border(1.dp, PlayerHudGlassBorder, CircleShape)
-                                        .clickable(onClick = onPlayPauseClick)
+                                        .clickable(
+                                            interactionSource = landscapePlayInteraction,
+                                            indication = ripple(),
+                                            onClick = onPlayPauseClick
+                                        )
                                         .testTag("play_pause_button")
                                 ) {
-                                    Icon(
-                                        imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                        contentDescription = if (isPlaying) "Pause" else "Play",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(36.dp)
-                                    )
+                                    AnimatedContent(
+                                        targetState = isPlaying,
+                                        transitionSpec = {
+                                            (fadeIn(tween(140, easing = FastOutSlowInEasing)) +
+                                                scaleIn(initialScale = 0.72f, animationSpec = tween(160, easing = FastOutSlowInEasing)))
+                                                .togetherWith(
+                                                    fadeOut(tween(110, easing = FastOutSlowInEasing)) +
+                                                        scaleOut(targetScale = 0.72f, animationSpec = tween(110, easing = FastOutSlowInEasing))
+                                                )
+                                        },
+                                        label = "play_pause_morph_landscape"
+                                    ) { playing ->
+                                        Icon(
+                                            imageVector = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                            contentDescription = if (playing) "Pause" else "Play",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(36.dp)
+                                        )
+                                    }
                                 }
 
                                 IconButton(
@@ -6892,4 +7137,130 @@ private fun createNightModeDynamicsProcessing(audioSessionId: Int): DynamicsProc
         }
     }.getOrNull()
 }
+
+private data class SeekRippleOverlayState(
+    val isForward: Boolean,
+    val seconds: Int,
+    val triggerTick: Int
+)
+
+/**
+ * Lightweight GPU-friendly circular ripple + staggered double-chevron overlay
+ * shown when double-tapping left/right or pressing D-Pad Left/Right to seek.
+ */
+@Composable
+private fun DoubleTapSeekRippleOverlay(
+    state: SeekRippleOverlayState,
+    modifier: Modifier = Modifier
+) {
+    val rippleProgress = remember(state.triggerTick) { Animatable(0f) }
+    val chevronPhase = remember(state.triggerTick) { Animatable(0f) }
+
+    LaunchedEffect(state.triggerTick) {
+        rippleProgress.snapTo(0f)
+        chevronPhase.snapTo(0f)
+        rippleProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing)
+        )
+    }
+    LaunchedEffect(state.triggerTick) {
+        chevronPhase.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 460, easing = FastOutSlowInEasing)
+        )
+    }
+
+    val p = rippleProgress.value
+    val c = chevronPhase.value
+    val directionSign = if (state.isForward) 1f else -1f
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .padding(horizontal = 24.dp)
+            .size(136.dp)
+    ) {
+        // Expanding circular ripple wave
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val radius = size.minDimension * (0.30f + 0.24f * p)
+            val fillAlpha = (1f - p) * 0.24f
+            val strokeAlpha = (1f - p) * 0.45f
+            drawCircle(
+                color = Color.White.copy(alpha = fillAlpha),
+                radius = radius
+            )
+            drawCircle(
+                color = Color(0xFF93C5FD).copy(alpha = strokeAlpha),
+                radius = radius,
+                style = Stroke(width = 2.dp.toPx())
+            )
+        }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            // Animated double-chevron (« or »)
+            Canvas(
+                modifier = Modifier
+                    .width(44.dp)
+                    .height(22.dp)
+            ) {
+                val strokeWidth = 2.8.dp.toPx()
+                val h = size.height
+                val halfH = h / 2f
+                val chevW = 9.dp.toPx()
+                val centerY = halfH
+                val baseShift = directionSign * ((c - 0.5f) * 6.dp.toPx())
+
+                fun drawChevron(cx: Float, alpha: Float) {
+                    val path = Path().apply {
+                        if (state.isForward) {
+                            moveTo(cx - chevW * 0.5f, centerY - halfH * 0.65f)
+                            lineTo(cx + chevW * 0.5f, centerY)
+                            lineTo(cx - chevW * 0.5f, centerY + halfH * 0.65f)
+                        } else {
+                            moveTo(cx + chevW * 0.5f, centerY - halfH * 0.65f)
+                            lineTo(cx - chevW * 0.5f, centerY)
+                            lineTo(cx + chevW * 0.5f, centerY + halfH * 0.65f)
+                        }
+                    }
+                    drawPath(
+                        path = path,
+                        color = Color.White.copy(alpha = alpha.coerceIn(0f, 1f)),
+                        style = Stroke(
+                            width = strokeWidth,
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round
+                        )
+                    )
+                }
+
+                val firstAlpha = (0.45f + 0.55f * kotlin.math.sin(c * Math.PI).toFloat())
+                val secondAlpha = (0.35f + 0.65f * kotlin.math.sin(((c - 0.18f).coerceIn(0f, 1f)) * Math.PI).toFloat())
+                val leftX = size.width * 0.36f + baseShift
+                val rightX = size.width * 0.64f + baseShift
+                if (state.isForward) {
+                    drawChevron(leftX, firstAlpha)
+                    drawChevron(rightX, secondAlpha)
+                } else {
+                    drawChevron(rightX, firstAlpha)
+                    drawChevron(leftX, secondAlpha)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = if (state.isForward) "+${state.seconds}s »" else "« -${state.seconds}s",
+                color = Color.White,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.2.sp
+            )
+        }
+    }
+}
+
 
