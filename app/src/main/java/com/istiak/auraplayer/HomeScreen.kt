@@ -19,7 +19,6 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -36,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.ImageLoader
 import coil.decode.VideoFrameDecoder
+import com.istiak.auraplayer.ui.components.AuraLiquidBufferingRing
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 
 @Composable
@@ -80,6 +80,8 @@ fun HomeScreen(
     onInvertSelectionInView: (List<VideoItem>) -> Unit = {},
     onPlaySelected: () -> Unit = {},
     onOpenMediaInfo: (VideoItem) -> Unit = {},
+    onOpenMovieDetails: (VideoItem) -> Unit = {},
+    onToggleIgnoreMetadata: (VideoItem, Boolean) -> Unit = { _, _ -> },
     onShareSelected: () -> Unit = {},
     onRequestPermission: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
@@ -91,6 +93,7 @@ fun HomeScreen(
     onNavigateUpTree: () -> Unit,
     onSelectFlatFolder: (String?) -> Unit,
     onPlayVideo: (VideoItem, List<VideoItem>) -> Unit,
+    onPlayVideoNow: (VideoItem, List<VideoItem>) -> Unit = onPlayVideo,
     onResumeLastPlayed: () -> Unit,
     onAddVideoToPlaylist: (VideoItem) -> Unit = {},
     onMoveToVault: (VideoItem) -> Unit,
@@ -110,6 +113,8 @@ fun HomeScreen(
     onOpenNetworkStream: () -> Unit = {},
     onOpenWifiTransfer: () -> Unit = {},
     onPlayEpisodeWithResume: (VideoItem, List<VideoItem>, Boolean) -> Unit = { vid, list, _ -> onPlayVideo(vid, list) },
+    canNavigateBackToParent: Boolean = false,
+    onNavigateBackToParent: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = LocalExtendedPalette.current
@@ -127,7 +132,9 @@ fun HomeScreen(
     val isDrilledInFlatFolder = selectedTab == MainNavTab.HOME &&
         settings.viewMode == LibraryViewMode.FOLDER &&
         selectedFlatFolderPath != null
-    val isDrilledDown = isDrilledInTree || isDrilledInFlatFolder
+    val isDrilledDown = isDrilledInTree ||
+        isDrilledInFlatFolder ||
+        (selectedTab == MainNavTab.ALL_VIDEOS && canNavigateBackToParent)
     val continueWatchingItems = remember(videos, playbackProgress) {
         playbackProgress.continueWatchingItems(videos = videos, maxCount = 5)
     }
@@ -191,7 +198,8 @@ fun HomeScreen(
                     showSearchBar = showSearchBar,
                     searchQuery = searchQuery,
                     onNavigateBack = {
-                        if (isDrilledInTree) onNavigateUpTree()
+                        if (selectedTab == MainNavTab.ALL_VIDEOS && canNavigateBackToParent) onNavigateBackToParent()
+                        else if (isDrilledInTree) onNavigateUpTree()
                         else onSelectFlatFolder(null)
                     },
                     onNavigateToPath = onNavigateToTreePath,
@@ -222,7 +230,14 @@ fun HomeScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
-                    CircularProgressIndicator(color = palette.brandTitleColor)
+                    AuraLiquidBufferingRing(
+                        size = 44.dp,
+                        strokeWidth = 3.5.dp,
+                        showHalo = true,
+                        primaryColor = palette.brandTitleColor,
+                        secondaryColor = androidx.compose.ui.graphics.Color(0xFF4DA3FF),
+                        trackColor = palette.brandTitleColor.copy(alpha = 0.14f)
+                    )
                 }
                 LiquidGlassTopHeader(
                     title = topTitle,
@@ -231,7 +246,8 @@ fun HomeScreen(
                     showSearchBar = showSearchBar,
                     searchQuery = searchQuery,
                     onNavigateBack = {
-                        if (isDrilledInTree) onNavigateUpTree()
+                        if (selectedTab == MainNavTab.ALL_VIDEOS && canNavigateBackToParent) onNavigateBackToParent()
+                        else if (isDrilledInTree) onNavigateUpTree()
                         else onSelectFlatFolder(null)
                     },
                     onNavigateToPath = onNavigateToTreePath,
@@ -271,7 +287,8 @@ fun HomeScreen(
                     showSearchBar = showSearchBar,
                     searchQuery = searchQuery,
                     onNavigateBack = {
-                        if (isDrilledInTree) onNavigateUpTree()
+                        if (selectedTab == MainNavTab.ALL_VIDEOS && canNavigateBackToParent) onNavigateBackToParent()
+                        else if (isDrilledInTree) onNavigateUpTree()
                         else onSelectFlatFolder(null)
                     },
                     onNavigateToPath = onNavigateToTreePath,
@@ -318,6 +335,11 @@ fun HomeScreen(
                     onOpenVideoMenu = { actionSheetVideo = it },
                     topTitle = topTitle,
                     isDrilledDown = isDrilledDown,
+                    onNavigateBackOverride = if (selectedTab == MainNavTab.ALL_VIDEOS && canNavigateBackToParent) {
+                        onNavigateBackToParent
+                    } else {
+                        null
+                    },
                     showSearchBar = showSearchBar,
                     searchQuery = searchQuery,
                     selectedQuickFilter = selectedQuickFilter,
@@ -368,9 +390,22 @@ fun HomeScreen(
         VideoOverflowBottomSheet(
             video = targetVideo,
             onDismiss = { actionSheetVideo = null },
+            onPlayVideoNow = {
+                actionSheetVideo = null
+                onPlayVideoNow(targetVideo, videos)
+            },
             onAddToPlaylist = {
                 actionSheetVideo = null
                 onAddVideoToPlaylist(targetVideo)
+            },
+            onOpenMovieDetails = {
+                actionSheetVideo = null
+                onOpenMovieDetails(targetVideo)
+            },
+            isIgnoredForMetadata = targetVideo.id in settings.ignoredMetadataVideoIds,
+            onToggleIgnoreMetadata = { ignore ->
+                actionSheetVideo = null
+                onToggleIgnoreMetadata(targetVideo, ignore)
             },
             onMoveToVault = {
                 actionSheetVideo = null

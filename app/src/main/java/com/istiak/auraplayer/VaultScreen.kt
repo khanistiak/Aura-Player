@@ -123,6 +123,7 @@ import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.request.videoFrameMillis
+import com.istiak.auraplayer.ui.components.AuraLiquidBufferingRing
 import com.istiak.auraplayer.ui.components.FrostedGlassSurface
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
 import com.istiak.auraplayer.ui.components.crystalOuterShadow
@@ -2110,10 +2111,13 @@ private fun VaultBatchProgressDialog(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(28.dp),
+            AuraLiquidBufferingRing(
+                size = 30.dp,
                 strokeWidth = 3.dp,
-                color = MaterialTheme.colorScheme.primary
+                showHalo = true,
+                primaryColor = MaterialTheme.colorScheme.primary,
+                secondaryColor = Color(0xFF4DA3FF),
+                trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(

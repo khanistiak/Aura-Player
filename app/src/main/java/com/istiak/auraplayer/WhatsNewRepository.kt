@@ -66,23 +66,23 @@ data class VersionReleaseEntry(
  */
 val defaultFallbackNotes: List<ReleaseNote> = listOf(
     ReleaseNote(
-        title = "TV Subtitle Controls",
-        description = "Dedicated subtitle size and contrast panel for 10-foot viewing.",
-        category = ReleaseChangeCategory.NEW
+        title = "Unindexed MKV Seeking",
+        description = "Cluster-aligned EBML seek fallback for MKV WEB-DL files with missing or broken cues.",
+        category = ReleaseChangeCategory.FIXED
     ),
     ReleaseNote(
-        title = "Liquid Glass Motion",
-        description = "60/120fps tab pill glide, card transitions, press bounce, and seek ripples.",
+        title = "Always-On CBR Seeking",
+        description = "Enabled constant-bitrate seeking and safer seek-state settling across large media files.",
         category = ReleaseChangeCategory.IMPROVED
     ),
     ReleaseNote(
-        title = "Seek Preview Thumbnails",
-        description = "Fast keyframe scrubbing previews for large H.265/HEVC and HDR/DV MKVs.",
-        category = ReleaseChangeCategory.IMPROVED
+        title = "Release Decoder Stability",
+        description = "Preserves playback position, play/pause state, and surface binding across HW, HW+, and SW switches.",
+        category = ReleaseChangeCategory.FIXED
     ),
     ReleaseNote(
-        title = "4K MKV Thumbnails & Seeking",
-        description = "Reliable non-black frame extraction and stutter-free MKV seeking.",
+        title = "Seek Preview Reliability",
+        description = "Fresh metadata retriever fallback prevents stuck placeholder icons during MKV scrubbing.",
         category = ReleaseChangeCategory.FIXED
     )
 )
@@ -231,7 +231,7 @@ class WhatsNewRepository(context: Context) {
 
         val currentRelease = VersionReleaseEntry(
             version = cleanCurrent,
-            headline = "4K/HDR Scrubbing Previews & Fluid Motion",
+            headline = "Unindexed MKV Seeking & Stability",
             releaseDate = "December 2026",
             highlights = currentHighlights,
             isCurrent = true,
@@ -239,6 +239,18 @@ class WhatsNewRepository(context: Context) {
         )
 
         val pastReleases = listOf(
+            VersionReleaseEntry(
+                version = "3.0.7",
+                headline = "4K/HDR Scrubbing Previews & Fluid Motion",
+                releaseDate = "December 2026",
+                highlights = listOf(
+                    "Fast keyframe seek preview thumbnails for large H.265/HEVC and HDR/DV MKVs.",
+                    "60/120fps Liquid Glass tab pill glide, card transitions, press bounce, and seek ripples.",
+                    "Dedicated Android TV subtitle size and contrast panel for 10-foot viewing.",
+                    "Reliable non-black 4K MKV frame extraction and improved release decoder stability."
+                ),
+                isCurrent = false
+            ),
             VersionReleaseEntry(
                 version = "3.0.6",
                 headline = "Instant Landscape Launch & PiP Polish",
@@ -379,7 +391,7 @@ class WhatsNewRepository(context: Context) {
     }
 
     companion object {
-        const val FALLBACK_VERSION_NAME = "3.0.7"
+        const val FALLBACK_VERSION_NAME = "3.0.8"
         private const val PREFS_NAME = "aura_whats_new_prefs"
         const val KEY_LAST_SEEN_CHANGELOG_VERSION = "last_seen_changelog_version"
         private const val KEY_CACHED_NOTES_PREFIX = "cached_release_notes_v4_"

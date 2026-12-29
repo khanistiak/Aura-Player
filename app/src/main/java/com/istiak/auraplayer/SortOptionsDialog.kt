@@ -76,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.istiak.auraplayer.ui.components.LiquidGlassDialogBlurBehind
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 import com.istiak.auraplayer.ui.theme.MxBlueAccent
 import kotlinx.coroutines.delay
@@ -139,6 +140,7 @@ fun SortOptionsDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        LiquidGlassDialogBlurBehind(blurRadius = 20.dp, dimAmount = 0.34f)
         Surface(
             shape = RoundedCornerShape(20.dp),
             color = dialogSurfaceColor,

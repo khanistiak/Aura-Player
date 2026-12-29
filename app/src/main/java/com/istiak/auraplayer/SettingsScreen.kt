@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.PlayCircleOutline
 import androidx.compose.material.icons.filled.Swipe
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -94,6 +95,7 @@ fun SettingsScreen(
     onOpenAppearanceSettings: () -> Unit,
     onOpenLiquidGlassSettings: () -> Unit = {},
     onOpenFolderSettings: () -> Unit,
+    onOpenStorageAnalytics: () -> Unit = {},
     onOpenPlayerSettings: () -> Unit,
     onOpenGestureSettings: () -> Unit,
     onOpenPrivateFolderSettings: () -> Unit,
@@ -155,6 +157,15 @@ fun SettingsScreen(
                 icon = Icons.Filled.FolderSpecial,
                 testTag = "settings_category_folders",
                 onClick = onOpenFolderSettings
+            )
+        )
+        add(
+            SettingsCategoryEntry(
+                key = "storage_analytics",
+                title = "Storage Analytics",
+                icon = Icons.Rounded.Storage,
+                testTag = "settings_category_storage_analytics",
+                onClick = onOpenStorageAnalytics
             )
         )
         add(
@@ -428,13 +439,8 @@ private fun SettingsCategoryRow(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .size(38.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(iconTint.copy(alpha = 0.14f))
-                    .border(
-                        width = 1.dp,
-                        color = iconTint.copy(alpha = 0.24f),
-                        shape = RoundedCornerShape(12.dp)
-                    )
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(iconTint.copy(alpha = 0.12f))
             ) {
                 Icon(
                     imageVector = icon,

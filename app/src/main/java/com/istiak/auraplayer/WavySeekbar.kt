@@ -70,8 +70,10 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -762,6 +764,7 @@ fun SeekBarWithFloatingTooltip(
     onToggleRemainingTime: () -> Unit = {},
     seekThumbnailProvider: SeekThumbnailProvider? = null,
     videoUri: Uri? = null,
+    hapticFeedbackEnabled: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -805,6 +808,7 @@ fun SeekBarWithFloatingTooltip(
                 abLoopEndMs = abLoopEndMs,
                 onSeekStartOrUpdate = onSeekStartOrUpdate,
                 onSeekCommit = onSeekCommit,
+                hapticFeedbackEnabled = hapticFeedbackEnabled,
                 modifier = Modifier
                     .weight(1f)
                     .onGloballyPositioned { coords ->
@@ -1064,6 +1068,7 @@ fun WavyVideoSeekBar(
     abLoopEndMs: Long? = null,
     onSeekStartOrUpdate: (Long) -> Unit,
     onSeekCommit: (Long) -> Unit,
+    hapticFeedbackEnabled: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val safeDuration = durationMs.coerceAtLeast(1000L)
@@ -1071,6 +1076,9 @@ fun WavyVideoSeekBar(
     val latestPositionProvider by rememberUpdatedState(positionProvider)
     val latestSeekUpdate by rememberUpdatedState(onSeekStartOrUpdate)
     val latestSeekCommit by rememberUpdatedState(onSeekCommit)
+    val latestChapters by rememberUpdatedState(chapters)
+    val latestHapticEnabled by rememberUpdatedState(hapticFeedbackEnabled)
+    val hapticFeedback = LocalHapticFeedback.current
     val textMeasurer = rememberTextMeasurer()
 
     val animatedAmplitudeFactor by animateFloatAsState(
@@ -1133,6 +1141,7 @@ fun WavyVideoSeekBar(
                     },
                     onHorizontalDrag = { change, dragAmount ->
                         change.consume()
+                        val previousTargetMs = activeDragTargetMs
                         cumulativeDragPx += dragAmount
                         val strokePx = 4.dp.toPx()
                         val trackStart = strokePx / 2f
@@ -1140,6 +1149,16 @@ fun WavyVideoSeekBar(
                         val usableWidth = (trackEnd - trackStart).coerceAtLeast(1f)
                         val deltaMs = ((cumulativeDragPx / usableWidth) * latestDurationMs.toDouble()).toLong()
                         activeDragTargetMs = (dragStartPositionMs + deltaMs).coerceIn(0L, latestDurationMs)
+                        if (latestHapticEnabled && latestChapters.size >= 2 && activeDragTargetMs != previousTargetMs) {
+                            val minPos = minOf(previousTargetMs, activeDragTargetMs)
+                            val maxPos = maxOf(previousTargetMs, activeDragTargetMs)
+                            val crossedChapter = latestChapters.any { ch ->
+                                ch.startTimeMs > minPos && ch.startTimeMs <= maxPos
+                            }
+                            if (crossedChapter) {
+                                hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        }
                         latestSeekUpdate(activeDragTargetMs)
                     },
                     onDragEnd = {

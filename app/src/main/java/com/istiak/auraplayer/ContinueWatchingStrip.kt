@@ -1,5 +1,8 @@
 package com.istiak.auraplayer
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,11 +37,15 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -55,6 +62,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.istiak.auraplayer.ui.components.AuraLiquidShimmerPlaceholder
 import com.istiak.auraplayer.ui.components.pressBounce
+import com.istiak.auraplayer.ui.components.rememberAmbientAccentColor
 import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 
@@ -76,12 +84,47 @@ fun ContinueWatchingStrip(
     if (items.isEmpty()) return
 
     val palette = LocalExtendedPalette.current
+    val isDark = palette.isDark
     val headerHorizontalPadding = if (inGridContainer) 2.dp else 18.dp
     val rowContentPadding = if (inGridContainer) PaddingValues(horizontal = 0.dp) else PaddingValues(horizontal = 16.dp)
+
+    var focusedVideoId by rememberSaveable { mutableStateOf<Long?>(null) }
+    val activeVideo = remember(items, focusedVideoId) {
+        focusedVideoId?.let { id -> items.firstOrNull { it.video.id == id }?.video }
+            ?: items.firstOrNull()?.video
+    }
+    val rawAmbientColor = rememberAmbientAccentColor(
+        video = activeVideo,
+        imageLoader = imageLoader,
+        enabled = settings.showVideoThumbnails,
+        fallbackColor = palette.sectionHeaderBlue
+    )
+    val animatedAmbientColor by animateColorAsState(
+        targetValue = rawAmbientColor,
+        animationSpec = tween(durationMillis = 450, easing = FastOutSlowInEasing),
+        label = "continue_watching_ambient_glow"
+    )
+    val glowAlpha = if (isDark) 0.22f else 0.14f
 
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .drawBehind {
+                val glowRadius = size.width * 0.72f
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            animatedAmbientColor.copy(alpha = glowAlpha),
+                            animatedAmbientColor.copy(alpha = glowAlpha * 0.35f),
+                            Color.Transparent
+                        ),
+                        center = Offset(size.width * 0.32f, size.height * 0.60f),
+                        radius = glowRadius.coerceAtLeast(1f)
+                    ),
+                    radius = glowRadius.coerceAtLeast(1f),
+                    center = Offset(size.width * 0.32f, size.height * 0.60f)
+                )
+            }
             .padding(top = 2.dp, bottom = 6.dp)
             .testTag("continue_watching_section")
     ) {
@@ -114,8 +157,10 @@ fun ContinueWatchingStrip(
                     showThumbnails = settings.showVideoThumbnails,
                     showFullNames = settings.showFullNames,
                     imageLoader = imageLoader,
+                    ambientGlowColor = animatedAmbientColor,
                     onClick = { onResumeVideo(item) },
-                    onDismiss = { onDismissItem(item) }
+                    onDismiss = { onDismissItem(item) },
+                    onFocused = { focusedVideoId = item.video.id }
                 )
             }
         }
@@ -128,8 +173,10 @@ private fun ContinueWatchingCard(
     showThumbnails: Boolean,
     showFullNames: Boolean,
     imageLoader: ImageLoader,
+    ambientGlowColor: Color,
     onClick: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onFocused: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val palette = LocalExtendedPalette.current
@@ -156,14 +203,15 @@ private fun ContinueWatchingCard(
         modifier = Modifier
             .width(164.dp)
             .height(94.dp)
+            .onFocusChanged { if (it.isFocused) onFocused() }
             .tvFocusHighlight(shape = cardShape, scaleOnFocus = 1.04f)
             .pressBounce(interactionSource = cardInteractionSource, pressedScale = 0.96f)
             .shadow(
                 elevation = if (isDark) 6.dp else 8.dp,
                 shape = cardShape,
                 clip = false,
-                spotColor = Color.Black.copy(alpha = if (isDark) 0.45f else 0.18f),
-                ambientColor = Color.Black.copy(alpha = if (isDark) 0.30f else 0.12f)
+                spotColor = ambientGlowColor.copy(alpha = if (isDark) 0.42f else 0.22f),
+                ambientColor = ambientGlowColor.copy(alpha = if (isDark) 0.30f else 0.14f)
             )
             .clip(cardShape)
             .background(if (isDark) Color(0xFF141824) else Color(0xFF1E2433))

@@ -80,6 +80,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.istiak.auraplayer.ui.components.AuraLiquidBufferingRing
+import com.istiak.auraplayer.ui.components.LiquidGlassDialogBlurBehind
 import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 import kotlinx.coroutines.delay
@@ -174,6 +176,7 @@ fun WifiTransferSheet(
         dragHandle = null,
         modifier = Modifier.testTag("wifi_transfer_sheet")
     ) {
+        LiquidGlassDialogBlurBehind(blurRadius = 20.dp, dimAmount = 0.34f)
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
@@ -347,10 +350,13 @@ fun WifiTransferSheet(
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    CircularProgressIndicator(
-                                        color = primary,
+                                    AuraLiquidBufferingRing(
+                                        size = 24.dp,
                                         strokeWidth = 2.5.dp,
-                                        modifier = Modifier.size(22.dp)
+                                        showHalo = true,
+                                        primaryColor = primary,
+                                        secondaryColor = Color(0xFF4DA3FF),
+                                        trackColor = primary.copy(alpha = 0.16f)
                                     )
                                     Text(
                                         text = "Starting local transfer server...",
@@ -641,10 +647,13 @@ fun WifiTransferSheet(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                CircularProgressIndicator(
-                                    color = primary,
+                                AuraLiquidBufferingRing(
+                                    size = 22.dp,
                                     strokeWidth = 2.5.dp,
-                                    modifier = Modifier.size(20.dp)
+                                    showHalo = false,
+                                    primaryColor = primary,
+                                    secondaryColor = Color(0xFF4DA3FF),
+                                    trackColor = primary.copy(alpha = 0.16f)
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(

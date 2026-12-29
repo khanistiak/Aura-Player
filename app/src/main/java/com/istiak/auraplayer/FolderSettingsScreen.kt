@@ -43,9 +43,12 @@ import androidx.compose.material.icons.filled.FilterAlt
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOff
 import androidx.compose.material.icons.filled.FolderSpecial
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -79,6 +82,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -126,6 +131,9 @@ fun FolderSettingsScreen(
     onForceRescanLibrary: () -> Unit,
     onClearMetadataCache: () -> Unit,
     onMarkAllAsSeen: () -> Unit = {},
+    onUpdateMovieMetadataMode: (MovieMetadataMode) -> Unit = {},
+    onUpdateMovieMetadataExcludedFolders: (Set<String>) -> Unit = {},
+    onUpdateCustomTmdbApiKey: (String) -> Unit = {},
     onBack: () -> Unit,
     onShowCapsuleToast: (String) -> Unit
 ) {
@@ -139,6 +147,9 @@ fun FolderSettingsScreen(
     var showSizePicker by remember { mutableStateOf(false) }
     var showBlacklistPicker by remember { mutableStateOf(false) }
     var showWhitelistPicker by remember { mutableStateOf(false) }
+    var showMovieMetadataModePicker by remember { mutableStateOf(false) }
+    var showMovieExcludedPicker by remember { mutableStateOf(false) }
+    var showTmdbApiKeyDialog by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
     val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -377,6 +388,56 @@ fun FolderSettingsScreen(
                 }
             }
 
+            // Section | Movie Metadata
+            item(key = "sec_movie_metadata") {
+                FsFrostedSection(title = "| Movie Metadata") {
+                    val modeLabel = when (settings.movieMetadataMode) {
+                        MovieMetadataMode.SMART_AUTO -> "Smart Auto-Detect"
+                        MovieMetadataMode.MOVIES_ONLY -> "Movies Folder Only"
+                        MovieMetadataMode.OFF -> "Off"
+                    }
+                    FsActionRow(
+                        icon = Icons.Filled.Movie,
+                        title = "Movie Metadata Mode",
+                        subtitle = "Hybrid TMDb matching · $modeLabel",
+                        onClick = { showMovieMetadataModePicker = true },
+                        testTag = "fs_movie_metadata_mode_row"
+                    )
+
+                    val excludedDesc = if (settings.movieMetadataExcludedFolders.isEmpty()) {
+                        "Default personal exclusions only"
+                    } else {
+                        "${settings.movieMetadataExcludedFolders.size} custom folder(s) excluded from TMDb"
+                    }
+                    FsActionRow(
+                        icon = Icons.Filled.FolderOff,
+                        title = "Metadata Excluded Folders",
+                        subtitle = excludedDesc,
+                        onClick = { showMovieExcludedPicker = true },
+                        testTag = "fs_movie_metadata_excluded_row"
+                    )
+
+                    val hasBuiltInKey = BuildConfig.TMDB_API_KEY.isNotBlank() &&
+                        BuildConfig.TMDB_API_KEY != "TMDB_API_KEY_DEFAULT_VALUE"
+                    val keyDesc = when {
+                        settings.customTmdbApiKey.isNotBlank() ->
+                            "Custom key saved (encrypted on device)"
+                        hasBuiltInKey ->
+                            "Using app TMDb key · Tap to override"
+                        else ->
+                            "Optional fallback · No key configured"
+                    }
+                    FsActionRow(
+                        icon = Icons.Filled.Key,
+                        title = "Custom TMDb API Key",
+                        subtitle = keyDesc,
+                        onClick = { showTmdbApiKeyDialog = true },
+                        showDivider = false,
+                        testTag = "fs_custom_tmdb_key_row"
+                    )
+                }
+            }
+
             // Section | Library Maintenance
             item(key = "sec_maintenance") {
                 FsFrostedSection(title = "| Library Maintenance") {
@@ -511,6 +572,130 @@ fun FolderSettingsScreen(
             },
             onDismiss = { showWhitelistPicker = false }
         )
+    }
+
+    if (showMovieMetadataModePicker) {
+        FsSingleChoiceModal(
+            title = "Movie Metadata Mode",
+            options = listOf(
+                MovieMetadataMode.SMART_AUTO to "Smart Auto-Detect (Movies + long releases)",
+                MovieMetadataMode.MOVIES_ONLY to "Movies Folder Only",
+                MovieMetadataMode.OFF to "Off"
+            ),
+            selectedValue = settings.movieMetadataMode,
+            onSelect = { mode ->
+                onUpdateMovieMetadataMode(mode)
+                showMovieMetadataModePicker = false
+            },
+            onDismiss = { showMovieMetadataModePicker = false }
+        )
+    }
+
+    if (showMovieExcludedPicker) {
+        FolderMultiExclusionDialog(
+            title = "Metadata Excluded Folders",
+            subtitle = "Skip TMDb lookup for videos in these folders (DCIM, Camera, WhatsApp, etc. are always excluded).",
+            folders = (availableFolders + settings.movieMetadataExcludedFolders).distinct().sorted(),
+            selectedFolders = settings.movieMetadataExcludedFolders,
+            onSave = { updated ->
+                onUpdateMovieMetadataExcludedFolders(updated)
+                showMovieExcludedPicker = false
+            },
+            onDismiss = { showMovieExcludedPicker = false }
+        )
+    }
+
+    if (showTmdbApiKeyDialog) {
+        CustomTmdbApiKeyDialog(
+            currentKey = settings.customTmdbApiKey,
+            onSave = { newKey ->
+                onUpdateCustomTmdbApiKey(newKey)
+                showTmdbApiKeyDialog = false
+                onShowCapsuleToast(
+                    if (newKey.isBlank()) "Custom TMDb API key cleared"
+                    else "Custom TMDb API key saved securely"
+                )
+            },
+            onDismiss = { showTmdbApiKeyDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun CustomTmdbApiKeyDialog(
+    currentKey: String,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalExtendedPalette.current
+    val isDark = palette.isDark
+    var keyInput by remember(currentKey) { mutableStateOf(currentKey) }
+    var revealKey by remember { mutableStateOf(false) }
+
+    FsModalCard(title = "Custom TMDb API Key", onDismiss = onDismiss) {
+        Text(
+            text = "Optional fallback TMDb v3 API key used when the app's configured key is unavailable. Stored encrypted on this device.",
+            color = palette.secondaryText,
+            fontSize = 12.5.sp,
+            lineHeight = 17.sp
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedTextField(
+            value = keyInput,
+            onValueChange = { keyInput = it.trim() },
+            placeholder = { Text("Paste TMDb v3 API key") },
+            singleLine = true,
+            visualTransformation = if (revealKey) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+                IconButton(onClick = { revealKey = !revealKey }) {
+                    Icon(
+                        imageVector = if (revealKey) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                        contentDescription = if (revealKey) "Hide key" else "Show key",
+                        tint = palette.secondaryText
+                    )
+                }
+            },
+            shape = RoundedCornerShape(14.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = FsCobaltActive,
+                unfocusedBorderColor = if (isDark) Color.White.copy(alpha = 0.2f) else Color(0xFFD6D9F8),
+                focusedTextColor = palette.primaryText,
+                unfocusedTextColor = palette.primaryText
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("fs_tmdb_key_input")
+        )
+        Spacer(modifier = Modifier.height(16.dp))
+        Row(
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (currentKey.isNotBlank()) {
+                TextButton(onClick = { onSave("") }) {
+                    Text("Clear", color = Color(0xFFDC2626))
+                }
+            } else {
+                Spacer(modifier = Modifier.width(1.dp))
+            }
+            Row {
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel", color = palette.secondaryText)
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(
+                    onClick = { onSave(keyInput) },
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = FsCobaltActive,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text("Save")
+                }
+            }
+        }
     }
 }
 

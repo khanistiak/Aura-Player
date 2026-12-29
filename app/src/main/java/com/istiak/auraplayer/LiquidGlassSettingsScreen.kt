@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.LineWeight
 import androidx.compose.material.icons.filled.Opacity
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Style
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material.icons.rounded.Pause
@@ -93,12 +94,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.selection.toggleable
+import com.istiak.auraplayer.ui.components.AuraMorphToggle
 import com.istiak.auraplayer.ui.components.FrostedBackdropState
 import com.istiak.auraplayer.ui.components.FrostedGlassSurface
+import com.istiak.auraplayer.ui.components.LocalToggleMotionStyle
 import com.istiak.auraplayer.ui.components.PremiumPastelIconBadge
 import com.istiak.auraplayer.ui.components.PremiumSettingSwitch
 import com.istiak.auraplayer.ui.components.MinimalSingleChoiceDialog
 import com.istiak.auraplayer.ui.components.ScrollAwareFixedHeader
+import com.istiak.auraplayer.ui.components.ToggleMotionStyle
 import com.istiak.auraplayer.ui.components.crystalOuterShadow
 import com.istiak.auraplayer.ui.components.recordFrostedBackdrop
 import com.istiak.auraplayer.ui.components.rememberScrollAwareGlassLayout
@@ -123,6 +127,8 @@ import kotlin.math.roundToInt
 @Composable
 fun LiquidGlassSettingsScreen(
     config: LiquidGlassConfig = LocalLiquidGlassConfig.current,
+    toggleMotionStyle: ToggleMotionStyle = LocalToggleMotionStyle.current,
+    onUpdateToggleMotionStyle: (ToggleMotionStyle) -> Unit = {},
     onUpdateEnabled: (Boolean) -> Unit,
     onUpdateHeaderLiquidGlassEnabled: (Boolean) -> Unit = {},
     onUpdateHdrModeEnabled: (Boolean) -> Unit,
@@ -151,6 +157,7 @@ fun LiquidGlassSettingsScreen(
     val palette = LocalExtendedPalette.current
     val isDark = palette.isDark
     var showHighlightStyleDialog by remember { mutableStateOf(false) }
+    var showToggleMotionDialog by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
     val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -245,6 +252,67 @@ fun LiquidGlassSettingsScreen(
                             onCheckedChange = onUpdateHdrModeEnabled,
                             testTag = "lg_toggle_hdr_mode"
                         )
+                    }
+                }
+
+                // | Toggle motion
+                item(key = "lg_sec_toggle_motion") {
+                    var squeezeDemoOn by remember { mutableStateOf(true) }
+                    var halfTurnDemoOn by remember { mutableStateOf(false) }
+                    var rollOutDemoOn by remember { mutableStateOf(true) }
+
+                    LgSectionCard(title = "| Toggle motion") {
+                        LgSelectionRow(
+                            icon = Icons.Filled.TouchApp,
+                            title = "Toggle motion style",
+                            currentOption = toggleMotionStyle.label,
+                            enabled = true,
+                            onClick = { showToggleMotionDialog = true },
+                            testTag = "lg_row_toggle_motion_style"
+                        )
+
+                        HorizontalDivider(
+                            thickness = 1.dp,
+                            color = dividerColor,
+                            modifier = Modifier.padding(horizontal = 14.dp)
+                        )
+
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 10.dp)
+                                .testTag("lg_toggle_motion_showcase")
+                        ) {
+                            ToggleMotionShowcaseItem(
+                                label = "Squeeze",
+                                style = ToggleMotionStyle.SQUEEZE,
+                                checked = squeezeDemoOn,
+                                isSelected = toggleMotionStyle == ToggleMotionStyle.SQUEEZE,
+                                onToggle = { squeezeDemoOn = it },
+                                onSelectStyle = { onUpdateToggleMotionStyle(ToggleMotionStyle.SQUEEZE) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            ToggleMotionShowcaseItem(
+                                label = "Half Turn",
+                                style = ToggleMotionStyle.HALF_TURN,
+                                checked = halfTurnDemoOn,
+                                isSelected = toggleMotionStyle == ToggleMotionStyle.HALF_TURN,
+                                onToggle = { halfTurnDemoOn = it },
+                                onSelectStyle = { onUpdateToggleMotionStyle(ToggleMotionStyle.HALF_TURN) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            ToggleMotionShowcaseItem(
+                                label = "Roll Out",
+                                style = ToggleMotionStyle.ROLL_OUT,
+                                checked = rollOutDemoOn,
+                                isSelected = toggleMotionStyle == ToggleMotionStyle.ROLL_OUT,
+                                onToggle = { rollOutDemoOn = it },
+                                onSelectStyle = { onUpdateToggleMotionStyle(ToggleMotionStyle.ROLL_OUT) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
 
@@ -560,6 +628,74 @@ fun LiquidGlassSettingsScreen(
             onDismiss = { showHighlightStyleDialog = false },
             dialogTestTag = "highlight_style_picker_dialog"
         )
+    }
+
+    if (showToggleMotionDialog) {
+        MinimalSingleChoiceDialog(
+            title = "Toggle motion style",
+            options = ToggleMotionStyle.entries.map { it.label },
+            selected = toggleMotionStyle.label,
+            onSelect = { chosenLabel ->
+                showToggleMotionDialog = false
+                val selectedStyle = ToggleMotionStyle.entries.firstOrNull { it.label == chosenLabel }
+                    ?: ToggleMotionStyle.SQUEEZE
+                onUpdateToggleMotionStyle(selectedStyle)
+            },
+            onDismiss = { showToggleMotionDialog = false },
+            dialogTestTag = "toggle_motion_style_picker_dialog"
+        )
+    }
+}
+
+@Composable
+private fun ToggleMotionShowcaseItem(
+    label: String,
+    style: ToggleMotionStyle,
+    checked: Boolean,
+    isSelected: Boolean,
+    onToggle: (Boolean) -> Unit,
+    onSelectStyle: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalExtendedPalette.current
+    val primary = MaterialTheme.colorScheme.primary
+    val chipBg by animateColorAsState(
+        targetValue = if (isSelected) primary.copy(alpha = if (palette.isDark) 0.18f else 0.10f) else Color.Transparent,
+        label = "toggle_showcase_chip_bg"
+    )
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = modifier
+            .padding(horizontal = 4.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(chipBg)
+            .padding(vertical = 6.dp, horizontal = 4.dp)
+    ) {
+        AuraMorphToggle(
+            checked = checked,
+            onCheckedChange = onToggle,
+            style = style,
+            modifier = Modifier.testTag("lg_showcase_toggle_${style.storedKey}")
+        )
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onSelectStyle)
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 8.dp)
+                .testTag("lg_showcase_label_${style.storedKey}")
+        ) {
+            Text(
+                text = label,
+                color = if (isSelected) primary else palette.secondaryText,
+                fontSize = 11.5.sp,
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 

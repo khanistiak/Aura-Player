@@ -226,6 +226,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import com.istiak.auraplayer.ui.components.AuraLiquidBufferingRing
 import com.istiak.auraplayer.ui.components.pressBounce
 import com.istiak.auraplayer.ui.components.requestKeyboardModeSafely
 import com.istiak.auraplayer.ui.components.tvFocusHighlight
@@ -273,10 +274,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.metadata.id3.ChapterFrame
 import androidx.media3.extractor.metadata.id3.TextInformationFrame
-import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -475,6 +474,9 @@ fun VideoPlayerScreen(
     settings: AppSettingsState,
     initialSavedPositionMs: Long = 0L,
     forceResumeOnStart: Boolean = false,
+    initialPreferredAudioLang: String? = null,
+    initialPreferredSubtitleLang: String? = null,
+    initialSubtitlesDisabled: Boolean = false,
     isInPictureInPictureMode: Boolean = false,
     onSavePlaybackProgress: (VideoItem, Long, Long, Boolean) -> Unit,
     onSaveBrightnessPreference: (videoUriKey: String, brightness: Float) -> Unit = { _, _ -> },
@@ -519,9 +521,23 @@ fun VideoPlayerScreen(
     var hasAttemptedSeekSnapRecovery by remember(currentVideo.id, currentVideo.uri) { mutableStateOf(false) }
     var hasAttemptedSwDecoderRecovery by remember(currentVideo.id, currentVideo.uri) { mutableStateOf(false) }
     var hasAttemptedErrorRePrepare by remember(currentVideo.id, currentVideo.uri) { mutableStateOf(false) }
-    val isLargeOrMkvVideo = remember(currentVideo.sizeBytes, currentVideo.displayName) {
+    val isLargeOrMkvVideo = remember(
+        currentVideo.sizeBytes,
+        currentVideo.displayName,
+        currentVideo.filePath,
+        currentVideo.mimeType,
+        currentVideo.uri
+    ) {
         currentVideo.sizeBytes >= 1_500_000_000L ||
-            currentVideo.displayName.endsWith(".mkv", ignoreCase = true)
+            currentVideo.displayName.endsWith(".mkv", ignoreCase = true) ||
+            currentVideo.filePath?.endsWith(".mkv", ignoreCase = true) == true ||
+            currentVideo.uri.toString().endsWith(".mkv", ignoreCase = true) ||
+            currentVideo.mimeType.contains("matroska", ignoreCase = true) ||
+            currentVideo.mimeType.contains("mkv", ignoreCase = true)
+    }
+    val latestFallbackDurationMs = remember { AtomicLong(currentVideo.durationMs.coerceAtLeast(0L)) }
+    SideEffect {
+        latestFallbackDurationMs.set(currentVideo.durationMs.coerceAtLeast(0L))
     }
 
     val liveSubtitleSyncOffsetMs = remember { AtomicLong(0L) }
@@ -556,13 +572,11 @@ fun VideoPlayerScreen(
             setEnableDecoderFallback(true)
             setExtensionRendererMode(extensionMode)
         }
-        val extractorsFactory = DefaultExtractorsFactory()
-            .setConstantBitrateSeekingEnabled(true)
-            .apply {
-                if (disableMatroskaCuesFallback) {
-                    setMatroskaExtractorFlags(MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES)
-                }
-            }
+        val extractorsFactory = createAuraExtractorsFactory(
+            context = context,
+            disableMatroskaCues = disableMatroskaCuesFallback,
+            fallbackDurationMsProvider = { latestFallbackDurationMs.get() }
+        )
         val mediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
@@ -1040,6 +1054,12 @@ fun VideoPlayerScreen(
     }
     var hasExitedPlayer by remember { mutableStateOf(false) }
     var hasCommittedInitialPlayerFrame by remember(currentVideo.id) { mutableStateOf(false) }
+    var hasRenderedFirstFrame by remember(currentVideo.id, currentVideo.uri) { mutableStateOf(false) }
+    var entryVeilTimedOut by remember(currentVideo.id, currentVideo.uri) { mutableStateOf(false) }
+    LaunchedEffect(currentVideo.id, currentVideo.uri) {
+        delay(220L)
+        entryVeilTimedOut = true
+    }
 
     fun persistCurrentVideoMemory(
         positionOverrideMs: Long? = null,
@@ -1387,6 +1407,9 @@ fun VideoPlayerScreen(
             if (exoPlayer.playbackState == Player.STATE_ENDED) exoPlayer.seekTo(0L)
             exoPlayer.play()
             showCenterToast("Playing")
+        }
+        if (settings.hapticFeedbackEnabled) {
+            hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
         isControlsVisible = true
         lastInteractionTick++
@@ -1791,7 +1814,7 @@ fun VideoPlayerScreen(
         val targetPlayWhenReady: Boolean
         when {
             reloadPos != null -> {
-                val clampedReload = reloadPos.coerceIn(0L, effectiveDuration)
+                val clampedReload = reloadPos.coerceIn(0L, maxOf(durationMs, effectiveDuration))
                 pendingResumePromptMs = null
                 targetStartPosMs = clampedReload
                 targetPlayWhenReady = reloadPlayWhenReady ?: true
@@ -1844,8 +1867,30 @@ fun VideoPlayerScreen(
 
         // Ensure PlayerView points at the active ExoPlayer instance (guards decoder switches against black screen)
         activePlayerView?.let { pv ->
-            if (pv.player !== exoPlayer) {
+            if (!hasExitedPlayer && pv.player !== exoPlayer) {
                 pv.player = exoPlayer
+            }
+        }
+        if (currentVideo.id == initialVideo.id && currentVideo.uri == initialVideo.uri) {
+            val hasAudioPref = !initialPreferredAudioLang.isNullOrBlank()
+            val hasSubPref = !initialPreferredSubtitleLang.isNullOrBlank()
+            if (hasAudioPref || hasSubPref || initialSubtitlesDisabled) {
+                val trackBuilder = exoPlayer.trackSelectionParameters.buildUpon()
+                if (hasAudioPref) {
+                    trackBuilder.setPreferredAudioLanguage(initialPreferredAudioLang)
+                }
+                when {
+                    initialSubtitlesDisabled -> {
+                        trackBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                        areSubtitlesEnabled = false
+                    }
+                    hasSubPref -> {
+                        trackBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        trackBuilder.setPreferredTextLanguage(initialPreferredSubtitleLang)
+                        areSubtitlesEnabled = true
+                    }
+                }
+                exoPlayer.trackSelectionParameters = trackBuilder.build()
             }
         }
         exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
@@ -1867,9 +1912,40 @@ fun VideoPlayerScreen(
             ?: currentVideo.durationMs.coerceAtLeast(0L)
         val isEnded = exoPlayer.playbackState == Player.STATE_ENDED
 
-        // Detach surface & pause playback immediately so UI frame transitions with zero stall
+        // Clear transient overlay/sheet/gesture/banner states synchronously so nothing ghosts over the list
+        isControlsVisible = false
+        activeDrawer = PlayerDrawerType.NONE
+        showSpeedBar = false
+        showSubtitleSyncBar = false
+        showDecoderDialog = false
+        showSleepTimerDialog = false
+        showInfoDialog = false
+        showRenameDialog = false
+        showOnlineSubtitleDialog = false
+        showDisplayInPlaybackDialog = false
+        showGesturesGuide = false
+        wasPlayingBeforeGesturesGuide = false
+        showLeaveConfirmDialog = false
+        activeInteractivePopup = null
+        centerBanner = null
+        lastDisplayedBanner = null
+        seekRippleState = null
+        showZoomMiniMap = false
+        isZoomOrPanGestureActive = false
+        isTemporary2xActive = false
+        leftEdgeVolumeVisible = false
+        isVolumeDragActive = false
+        rightEdgeBrightnessVisible = false
+        isBrightnessDragActive = false
+
+        // Hide SurfaceView and detach player immediately so hardware overlay cannot flash during fadeOut
         exoPlayer.playWhenReady = false
-        activePlayerView?.player = null
+        activePlayerView?.apply {
+            visibility = android.view.View.INVISIBLE
+            keepScreenOn = false
+            setKeepContentOnPlayerReset(false)
+            player = null
+        }
 
         // Update in-memory Continue Watching progress state on the spot & dispatch async Dispatchers.IO persistence
         durationMs = totalDurationMs
@@ -2020,9 +2096,7 @@ fun VideoPlayerScreen(
     )
 
     DisposableEffect(Unit) {
-        val previousDecorBg = activity?.window?.decorView?.background
         activity?.window?.let { win ->
-            win.decorView.setBackgroundColor(android.graphics.Color.BLACK)
             win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             WindowCompat.getInsetsController(win, localView).apply {
                 systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -2031,7 +2105,6 @@ fun VideoPlayerScreen(
         onDispose {
             activity?.window?.let { win ->
                 win.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                win.decorView.background = previousDecorBg
                 val lp = win.attributes
                 lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
                 win.attributes = lp
@@ -2041,7 +2114,9 @@ fun VideoPlayerScreen(
                     isAppearanceLightNavigationBars = !latestIsDarkTheme
                 }
             }
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            if (!hasExitedPlayer) {
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
         }
     }
 
@@ -2270,10 +2345,15 @@ fun VideoPlayerScreen(
                             return
                         }
                         if (exoPlayer.playbackState == Player.STATE_READY && !exoPlayer.isLoading) {
-                            pendingSeekPositionMs = null
-                            isSeekSettling = false
-                            if (!isScrubbing) {
-                                currentPositionMs = landedPos
+                            val elapsed = System.currentTimeMillis() - pendingSeekTimestampMs
+                            if (abs(landedPos - target) <= 10_000L || elapsed >= 800L) {
+                                pendingSeekPositionMs = null
+                                isSeekSettling = false
+                                if (!isScrubbing) {
+                                    currentPositionMs = landedPos
+                                }
+                            } else if (!isScrubbing) {
+                                currentPositionMs = target
                             }
                         } else if (!isScrubbing) {
                             currentPositionMs = landedPos.takeIf { it > 0L } ?: target
@@ -2377,6 +2457,10 @@ fun VideoPlayerScreen(
                         .sortedBy { it.startTimeMs }
                     chapters = buildVideoChapters(exoPlayer.mediaMetadata, durationMs, combined)
                 }
+            }
+
+            override fun onRenderedFirstFrame() {
+                hasRenderedFirstFrame = true
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -3035,18 +3119,40 @@ fun VideoPlayerScreen(
         }
     }
 
+    val themeEntryBg = if (latestIsDarkTheme) Color(0xFF0A1124) else Color(0xFFF2F6FD)
+    val showEntryVeil = !hasExitedPlayer && !isInPipMode && !hasRenderedFirstFrame && !entryVeilTimedOut
+    val entryVeilAlpha by animateFloatAsState(
+        targetValue = if (showEntryVeil) 1f else 0f,
+        animationSpec = tween(durationMillis = 130, easing = FastOutSlowInEasing),
+        label = "player_entry_veil_alpha"
+    )
+    val playerBackdropAlpha by animateFloatAsState(
+        targetValue = when {
+            hasExitedPlayer -> 0f
+            isInPipMode -> 1f
+            hasRenderedFirstFrame || entryVeilTimedOut -> 1f
+            else -> 0f
+        },
+        animationSpec = tween(
+            durationMillis = if (hasExitedPlayer) 60 else 135,
+            easing = FastOutSlowInEasing
+        ),
+        label = "player_backdrop_alpha"
+    )
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(if (hasExitedPlayer) Color.Transparent else Color.Black.copy(alpha = playerBackdropAlpha))
             .testTag("video_player_screen")
     ) {
         // Hardware/FFmpeg Accelerated PlayerView with Subtitle Customization & Pinch-to-Zoom scaling
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
-                    setBackgroundColor(android.graphics.Color.BLACK)
-                    setShutterBackgroundColor(android.graphics.Color.BLACK)
+                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    setKeepContentOnPlayerReset(true)
                     useController = false
                     resizeMode = scaleMode.resizeMode
                     player = exoPlayer
@@ -3056,9 +3162,24 @@ fun VideoPlayerScreen(
             },
             update = { playerView ->
                 activePlayerView = playerView
-                playerView.setBackgroundColor(android.graphics.Color.BLACK)
-                playerView.setShutterBackgroundColor(android.graphics.Color.BLACK)
-                playerView.player = exoPlayer
+                if (hasExitedPlayer) {
+                    if (playerView.visibility != android.view.View.INVISIBLE) {
+                        playerView.visibility = android.view.View.INVISIBLE
+                    }
+                    playerView.keepScreenOn = false
+                    playerView.setKeepContentOnPlayerReset(false)
+                    if (playerView.player != null) {
+                        playerView.player = null
+                    }
+                    return@AndroidView
+                }
+                if (playerView.visibility != android.view.View.VISIBLE) {
+                    playerView.visibility = android.view.View.VISIBLE
+                }
+                if (playerView.player !== exoPlayer) {
+                    playerView.player = exoPlayer
+                }
+                playerView.keepScreenOn = true
                 playerView.resizeMode = if (isInPipMode) {
                     AspectRatioFrameLayout.RESIZE_MODE_FIT
                 } else {
@@ -3105,11 +3226,30 @@ fun VideoPlayerScreen(
                     )
                 }
             },
+            onRelease = { playerView ->
+                playerView.visibility = android.view.View.INVISIBLE
+                playerView.keepScreenOn = false
+                playerView.setKeepContentOnPlayerReset(false)
+                playerView.player = null
+                if (activePlayerView === playerView) {
+                    activePlayerView = null
+                }
+            },
             modifier = Modifier
                 .fillMaxSize()
                 .onSizeChanged { playerSurfaceSizePx = it }
                 .testTag("exoplayer_surface_view")
         )
+
+        // Smooth first-frame veil matching the underlying library surface so SurfaceView never pops black on open
+        if (entryVeilAlpha > 0.01f && !hasExitedPlayer) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = entryVeilAlpha }
+                    .background(themeEntryBg)
+            )
+        }
 
         // Optional Night-Mode Blue-Light Warmth Filter over video surface only
         if (nightModeActive) {
@@ -3633,16 +3773,18 @@ fun VideoPlayerScreen(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(56.dp)
+                    .size(58.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFF0E1320).copy(alpha = 0.62f))
-                    .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                    .background(Color(0xFF0E1320).copy(alpha = 0.60f))
+                    .border(1.dp, Color.White.copy(alpha = 0.18f), CircleShape)
             ) {
-                CircularProgressIndicator(
-                    color = Color.White,
-                    trackColor = Color.White.copy(alpha = 0.20f),
+                AuraLiquidBufferingRing(
+                    size = 34.dp,
                     strokeWidth = 3.dp,
-                    modifier = Modifier.size(30.dp)
+                    showHalo = true,
+                    primaryColor = Color(0xFF2563EB),
+                    secondaryColor = Color(0xFF4DA3FF),
+                    trackColor = Color.White.copy(alpha = 0.18f)
                 )
             }
         }
@@ -3890,9 +4032,9 @@ fun VideoPlayerScreen(
 
         // MAIN MX PLAYER HUD (Top Header + Second-Row Quick Ribbon + Bottom Seek/Transport)
         AnimatedVisibility(
-            visible = !isInPipMode && isControlsVisible && !isScreenLocked && activeDrawer == PlayerDrawerType.NONE,
-            enter = fadeIn(tween(durationMillis = 220, easing = FastOutSlowInEasing)),
-            exit = fadeOut(tween(durationMillis = 220, easing = FastOutSlowInEasing)),
+            visible = !hasExitedPlayer && !isInPipMode && isControlsVisible && !isScreenLocked && activeDrawer == PlayerDrawerType.NONE,
+            enter = fadeIn(tween(durationMillis = 140, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(durationMillis = if (hasExitedPlayer) 60 else 160, easing = FastOutSlowInEasing)),
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(2f)
@@ -4567,6 +4709,7 @@ fun VideoPlayerScreen(
                         },
                         seekThumbnailProvider = seekThumbnailProvider,
                         videoUri = currentVideo.uri,
+                        hapticFeedbackEnabled = settings.hapticFeedbackEnabled,
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -4599,6 +4742,9 @@ fun VideoPlayerScreen(
                                 exoPlayer.seekTo(0L)
                             }
                             exoPlayer.play()
+                        }
+                        if (settings.hapticFeedbackEnabled) {
+                            hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
                         lastInteractionTick++
                     }
@@ -5160,6 +5306,7 @@ fun VideoPlayerScreen(
                 showTimestamps = false,
                 seekThumbnailProvider = seekThumbnailProvider,
                 videoUri = currentVideo.uri,
+                hapticFeedbackEnabled = settings.hapticFeedbackEnabled,
                 modifier = Modifier.fillMaxWidth()
             )
         }

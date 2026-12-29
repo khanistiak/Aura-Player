@@ -504,7 +504,6 @@ fun rememberScrollAwareGlassLayout(
         onDispose {
             if (ambientBackdrop != null && ambientBackdrop.activeContentLayer === tabContentGraphicsLayer) {
                 ambientBackdrop.activeContentLayer = null
-                ambientBackdrop.targetGlassProgress = 0f
             }
         }
     }
@@ -707,11 +706,14 @@ fun FrostedGlassSurface(
     // Dynamic Frost (0%..100%) & Backdrop Opacity driven by LiquidGlassConfig
     val frostNorm = glassConfig.frostPercent.coerceIn(0f, 1f)
     val targetMaxBlurDp = if (blurRadius <= 0.dp) 0.dp else 28.dp
+    // Keep RenderEffect blur radius constant for the active frost configuration so scroll/back
+    // transitions fade strictly via graphicsLayer alpha with zero per-frame RenderEffect churn
+    // and zero Android 12+ hardware-layer reallocation flash.
     val effectiveBlurDp = when {
         isLiveGlassActive && targetMaxBlurDp > 0.dp ->
-            (28.dp * frostNorm) * effectiveGlassProgress
+            28.dp * frostNorm
         !isLiveGlassActive && !isFullWidthHeader && !isSolidFallbackCapsule && targetMaxBlurDp > 0.dp ->
-            14.dp * effectiveGlassProgress
+            14.dp
         else -> 0.dp
     }
     val blurPx = with(density) { effectiveBlurDp.toPx() }

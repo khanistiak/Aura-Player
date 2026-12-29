@@ -44,10 +44,13 @@ import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material.icons.filled.Usb
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -166,6 +169,7 @@ fun DirectoryBrowserScreen(
     onOpenVideoMenu: (VideoItem) -> Unit,
     topTitle: String = "Videos",
     isDrilledDown: Boolean = false,
+    onNavigateBackOverride: (() -> Unit)? = null,
     showSearchBar: Boolean = false,
     searchQuery: String = "",
     selectedQuickFilter: LibraryQuickFilter = LibraryQuickFilter.ALL,
@@ -243,31 +247,32 @@ fun DirectoryBrowserScreen(
         LibraryViewMode.TREE -> "tree:${cleanTreePath.ifEmpty { "__ROOT__" }}"
         LibraryViewMode.LIBRARY -> "library"
     }
-    val homeStaggerTracker = rememberStaggeredEntryTracker(resetKey = folderRouteKey)
-    val folderTransitionProgress = remember { Animatable(1f) }
+    // Keep a single stagger tracker across folder routes so navigating back from a subfolder
+    // never drops Home/Folder items to alpha = 0f and replays the entrance fade.
+    val homeStaggerTracker = rememberStaggeredEntryTracker(resetKey = Unit)
+    val savedFolderListPositions = remember { mutableMapOf<String, Pair<Int, Int>>() }
+    val savedFolderGridPositions = remember { mutableMapOf<String, Pair<Int, Int>>() }
     var lastFolderRouteKey by remember { mutableStateOf(folderRouteKey) }
-    LaunchedEffect(folderRouteKey) {
-        if (lastFolderRouteKey != folderRouteKey) {
-            lastFolderRouteKey = folderRouteKey
-            folderTransitionProgress.snapTo(0f)
-            folderTransitionProgress.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(
-                    durationMillis = AuraMotion.CARD_OPEN_DURATION_MS,
-                    easing = FastOutSlowInEasing
-                )
-            )
-        }
-    }
     val canNavigateBackInBrowser = !isMultiSelectMode &&
         ((isTreeMode && cleanTreePath.isNotEmpty()) ||
             (isFolderMode && selectedFlatFolderPath != null))
 
-    // Reset Home list/grid scroll position only when drilling into/out of a subfolder (preserving
-    // scroll position when switching between Home and All Videos tabs).
-    LaunchedEffect(cleanTreePath, selectedFlatFolderPath) {
-        runCatching { homeListState.scrollToItem(0) }
-        runCatching { homeGridState.scrollToItem(0) }
+    // Preserve each folder's scroll position when navigating between parent and child folders
+    // (avoiding abrupt scroll jumps and glass header blur snaps when backing out of Movies).
+    LaunchedEffect(folderRouteKey) {
+        val previousKey = lastFolderRouteKey
+        if (previousKey != folderRouteKey) {
+            savedFolderListPositions[previousKey] =
+                homeListState.firstVisibleItemIndex to homeListState.firstVisibleItemScrollOffset
+            savedFolderGridPositions[previousKey] =
+                homeGridState.firstVisibleItemIndex to homeGridState.firstVisibleItemScrollOffset
+            lastFolderRouteKey = folderRouteKey
+
+            val (listIdx, listOff) = savedFolderListPositions[folderRouteKey] ?: (0 to 0)
+            val (gridIdx, gridOff) = savedFolderGridPositions[folderRouteKey] ?: (0 to 0)
+            runCatching { homeListState.scrollToItem(listIdx, listOff) }
+            runCatching { homeGridState.scrollToItem(gridIdx, gridOff) }
+        }
     }
     LaunchedEffect(selectedQuickFilter) {
         runCatching { homeListState.scrollToItem(0) }
@@ -588,15 +593,6 @@ fun DirectoryBrowserScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .keepTabMountedVisibility(isVisible = isHomeTabActive)
-                        .graphicsLayer {
-                            val p = folderTransitionProgress.value
-                            if (p < 1f) {
-                                val scale = 0.965f + (0.035f * p)
-                                scaleX = scale
-                                scaleY = scale
-                                alpha *= (0.35f + 0.65f * p)
-                            }
-                        }
                         .testTag("home_tab_container")
                 ) {
                     when (settings.viewMode) {
@@ -1453,7 +1449,9 @@ fun DirectoryBrowserScreen(
                     showSearchBar = showSearchBar,
                     searchQuery = searchQuery,
                     onNavigateBack = {
-                        if (isTreeMode && cleanTreePath.isNotEmpty()) onNavigateUpTree()
+                        val overrideBack = onNavigateBackOverride
+                        if (overrideBack != null) overrideBack()
+                        else if (isTreeMode && cleanTreePath.isNotEmpty()) onNavigateUpTree()
                         else onSelectFlatFolder(null)
                     },
                     onNavigateToPath = onNavigateToTreePath,
@@ -1662,7 +1660,11 @@ private fun SectionHeaderLabel(
 fun VideoOverflowBottomSheet(
     video: VideoItem,
     onDismiss: () -> Unit,
+    onPlayVideoNow: () -> Unit = {},
     onAddToPlaylist: () -> Unit = {},
+    onOpenMovieDetails: () -> Unit = {},
+    isIgnoredForMetadata: Boolean = false,
+    onToggleIgnoreMetadata: (Boolean) -> Unit = {},
     onMoveToVault: () -> Unit,
     onShowMediaInfo: () -> Unit,
     onRename: () -> Unit,
@@ -1702,6 +1704,37 @@ fun VideoOverflowBottomSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
             HorizontalDivider(color = palette.neutralChipBg)
+
+            // Action -1: Explicit Instant Playback (bypasses Movie Detail View)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onPlayVideoNow)
+                    .padding(vertical = 14.dp)
+                    .testTag("sheet_play_now_${video.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.PlayArrow,
+                    contentDescription = null,
+                    tint = palette.brandTitleColor,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(14.dp))
+                Column {
+                    Text(
+                        text = "Play Now",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.primaryText
+                    )
+                    Text(
+                        text = "Start playback immediately",
+                        fontSize = 12.sp,
+                        color = palette.secondaryText
+                    )
+                }
+            }
 
             // Action 0: Add to Playlist
             Row(
@@ -1759,6 +1792,72 @@ fun VideoOverflowBottomSheet(
                     )
                     Text(
                         text = "Instant zero-copy move to /storage/emulated/0/AuraPlayer/.private/",
+                        fontSize = 12.sp,
+                        color = palette.secondaryText
+                    )
+                }
+            }
+
+            // Action 1.5: Movie Details (TMDb)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenMovieDetails)
+                    .padding(vertical = 14.dp)
+                    .testTag("sheet_movie_details_${video.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Movie,
+                    contentDescription = null,
+                    tint = palette.brandTitleColor,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(14.dp))
+                Column {
+                    Text(
+                        text = "Movie Details",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.primaryText
+                    )
+                    Text(
+                        text = "Poster, synopsis, cast & track selection",
+                        fontSize = 12.sp,
+                        color = palette.secondaryText
+                    )
+                }
+            }
+
+            // Action 1.6: Treat as Movie / Ignore Metadata
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggleIgnoreMetadata(!isIgnoredForMetadata) }
+                    .padding(vertical = 14.dp)
+                    .testTag("sheet_toggle_movie_metadata_${video.id}")
+            ) {
+                Icon(
+                    imageVector = if (isIgnoredForMetadata) Icons.Filled.Movie else Icons.Filled.VisibilityOff,
+                    contentDescription = null,
+                    tint = palette.brandTitleColor,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(14.dp))
+                Column {
+                    Text(
+                        text = if (isIgnoredForMetadata) "Treat as Movie" else "Ignore Metadata",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.primaryText
+                    )
+                    Text(
+                        text = if (isIgnoredForMetadata) {
+                            "Re-enable TMDb movie lookup for this video"
+                        } else {
+                            "Skip online movie metadata lookup for this video"
+                        },
                         fontSize = 12.sp,
                         color = palette.secondaryText
                     )

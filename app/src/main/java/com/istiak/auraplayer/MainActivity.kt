@@ -27,6 +27,7 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.snap
@@ -35,7 +36,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
@@ -135,6 +138,7 @@ import androidx.compose.ui.graphics.rememberGraphicsLayer
 import coil.Coil
 import coil.annotation.ExperimentalCoilApi
 import com.istiak.auraplayer.ui.components.FrostedBackdropState
+import com.istiak.auraplayer.ui.components.LocalToggleMotionStyle
 import com.istiak.auraplayer.ui.components.LocalFrostedBackdropState
 import com.istiak.auraplayer.ui.components.isAndroidTvMode
 import com.istiak.auraplayer.ui.theme.AuraPlayerTheme
@@ -154,13 +158,15 @@ enum class ActiveOverlayScreen {
     APPEARANCE_SETTINGS,
     LIQUID_GLASS_SETTINGS,
     FOLDER_SETTINGS,
+    STORAGE_ANALYTICS,
     PLAYER_SETTINGS,
     GESTURE_SETTINGS,
     PRIVATE_FOLDER_SETTINGS,
     ABOUT,
     CHANGELOG,
     CODEC_DIAGNOSTICS,
-    MEDIA_INFO
+    MEDIA_INFO,
+    MOVIE_DETAIL
 }
 
 enum class FolderPickerMode {
@@ -324,6 +330,11 @@ internal fun extractIncomingVideoUris(intent: Intent?): List<Uri> {
 class MainActivity : FragmentActivity() {
 
     private var isActivelyPlayingVideo: Boolean = false
+    private var lastResolvedRootBgColor: Int? = null
+
+    fun updateResolvedRootBackgroundColor(argb: Int) {
+        lastResolvedRootBgColor = argb
+    }
     private var pipAspectRatio: Rational = Rational(16, 9)
     private val isInPipModeState = mutableStateOf(false)
     private val showUpdateSheetRequestState = mutableStateOf(false)
@@ -425,8 +436,16 @@ class MainActivity : FragmentActivity() {
         super.onResume()
         val currentlyInPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
         isInPipModeState.value = currentlyInPip
-        if (currentlyInPip || isActivelyPlayingVideo) {
+        if (currentlyInPip) {
             window.decorView.setBackgroundColor(android.graphics.Color.BLACK)
+        } else {
+            val fallbackBg = lastResolvedRootBgColor ?: run {
+                val isNight = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                    android.content.res.Configuration.UI_MODE_NIGHT_YES
+                if (isNight) android.graphics.Color.parseColor("#0A1124")
+                else android.graphics.Color.parseColor("#F2F6FD")
+            }
+            window.decorView.setBackgroundColor(fallbackBg)
         }
     }
 
@@ -464,7 +483,7 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
         addOnPictureInPictureModeChangedListener { info ->
             isInPipModeState.value = info.isInPictureInPictureMode
-            if (info.isInPictureInPictureMode || isActivelyPlayingVideo) {
+            if (info.isInPictureInPictureMode) {
                 window.decorView.setBackgroundColor(android.graphics.Color.BLACK)
             }
         }
@@ -505,7 +524,8 @@ class MainActivity : FragmentActivity() {
 
             CompositionLocalProvider(
                 LocalFrostedBackdropState provides frostedBackdropState,
-                LocalLiquidGlassConfig provides liveGlassConfig
+                LocalLiquidGlassConfig provides liveGlassConfig,
+                LocalToggleMotionStyle provides settings.toggleMotionStyle
             ) {
                 AuraPlayerTheme(
                     darkTheme = useDarkTheme,
@@ -640,6 +660,15 @@ fun AuraPlayerApp(
     var privateFolderReturnScreen by rememberSaveable { mutableStateOf(ActiveOverlayScreen.SETTINGS) }
     var liquidGlassReturnScreen by rememberSaveable { mutableStateOf(ActiveOverlayScreen.SETTINGS) }
     var mediaInfoTargetVideo by remember { mutableStateOf<VideoItem?>(null) }
+    var mediaInfoReturnScreen by rememberSaveable { mutableStateOf(ActiveOverlayScreen.NONE) }
+    var movieDetailTargetVideo by remember { mutableStateOf<VideoItem?>(null) }
+    var movieDetailPlaylist by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
+    var movieDetailReturnScreen by rememberSaveable { mutableStateOf(ActiveOverlayScreen.NONE) }
+    var folderReturnOverlayScreen by rememberSaveable { mutableStateOf(ActiveOverlayScreen.NONE) }
+    var libraryReturnOverlayScreen by rememberSaveable { mutableStateOf(ActiveOverlayScreen.NONE) }
+    var openedAnalyticsTreePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var vaultReturnScreen by rememberSaveable { mutableStateOf(ActiveOverlayScreen.NONE) }
+    var pendingAnalyticsReturnCleanup by remember { mutableStateOf(false) }
 
     var allVideos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
     var vaultVideos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
@@ -680,6 +709,7 @@ fun AuraPlayerApp(
     var activePlayingVideo by remember { mutableStateOf<VideoItem?>(null) }
     var activePlaylist by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
     var forceResumeOnPlayerStart by remember { mutableStateOf(false) }
+    var pendingPlaybackTrackParams by remember { mutableStateOf(MovieDetailPlaybackParams()) }
 
     // Capture incoming Share / View intents delivered both on cold launch and via onNewIntent
     LaunchedEffect(incomingVideoRequest) {
@@ -713,6 +743,7 @@ fun AuraPlayerApp(
             screen == ActiveOverlayScreen.APPEARANCE_SETTINGS ||
             screen == ActiveOverlayScreen.LIQUID_GLASS_SETTINGS ||
             screen == ActiveOverlayScreen.FOLDER_SETTINGS ||
+            screen == ActiveOverlayScreen.STORAGE_ANALYTICS ||
             screen == ActiveOverlayScreen.PLAYER_SETTINGS ||
             screen == ActiveOverlayScreen.GESTURE_SETTINGS ||
             screen == ActiveOverlayScreen.CODEC_DIAGNOSTICS ||
@@ -854,12 +885,30 @@ fun AuraPlayerApp(
     fun launchPlayer(
         video: VideoItem,
         playlist: List<VideoItem>,
-        forceResumeOnStart: Boolean = false
+        forceResumeOnStart: Boolean = false,
+        trackParams: MovieDetailPlaybackParams = MovieDetailPlaybackParams(),
+        launchSource: String = "direct_launchPlayer"
     ) {
+        val latestSettings = currentSettings
+        val inMoviesFolder = MovieDetectionEngine.isInsidePriorityMovieFolder(video)
+        if (inMoviesFolder) {
+            val isIgnored = video.id in latestSettings.ignoredMetadataVideoIds &&
+                video.id !in latestSettings.manualMovieVideoIds
+            val callerTrace = Throwable().stackTrace
+                .drop(1)
+                .filter { it.className.startsWith("com.istiak.auraplayer") }
+                .take(8)
+                .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+            android.util.Log.i(
+                "AuraMovieRoute",
+                "videoId=${video.id} title=${video.displayName.ifBlank { video.title }} source=$launchSource durationMs=${video.durationMs} folder=${video.folderName} rel=${video.relativePath} inMovies=true hardExcluded=false ignored=$isIgnored excluded=false mode=${latestSettings.movieMetadataMode.name} target=VideoPlayerScreen caller=[$callerTrace]"
+            )
+        }
         // Set activePlayingVideo FIRST so the dark player surface mounts immediately on frame 1,
         // and synchronously request the target orientation so landscape videos open straight into
         // landscape without rendering a portrait player frame first.
         forceResumeOnPlayerStart = forceResumeOnStart
+        pendingPlaybackTrackParams = trackParams
         activePlaylist = playlist
         activePlayingVideo = video
 
@@ -906,6 +955,52 @@ fun AuraPlayerApp(
                     }
                 }
             }
+        }
+    }
+
+    fun openVideoOrMovieDetail(
+        video: VideoItem,
+        playlist: List<VideoItem>,
+        returnScreen: ActiveOverlayScreen = ActiveOverlayScreen.NONE,
+        forceResumeIfPlayer: Boolean = false,
+        source: String = "folder_tap"
+    ) {
+        val latestSettings = currentSettings
+        val detection = runCatching { MovieDetectionEngine.evaluate(video, latestSettings) }.getOrNull()
+        val isHardExcluded = MovieDetectionEngine.isHardExcludedCapture(video)
+        val isInPriorityMovieFolder = MovieDetectionEngine.isInsidePriorityMovieFolder(video)
+        val isExplicitlyIgnored = video.id in latestSettings.ignoredMetadataVideoIds &&
+            video.id !in latestSettings.manualMovieVideoIds
+        val isExplicitlyExcludedFolder = detection?.isExcluded == true
+        val shouldOpenDetail = detection?.isEligible == true
+        val routeTarget = if (shouldOpenDetail) "MovieDetailScreen" else "VideoPlayerScreen"
+        val callerSuffix = if (!shouldOpenDetail && isInPriorityMovieFolder && !isHardExcluded) {
+            val callerTrace = Throwable().stackTrace
+                .drop(1)
+                .filter { it.className.startsWith("com.istiak.auraplayer") }
+                .take(8)
+                .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+            " caller=[$callerTrace]"
+        } else {
+            ""
+        }
+        android.util.Log.i(
+            "AuraMovieRoute",
+            "videoId=${video.id} title=${video.displayName.ifBlank { video.title }} source=$source durationMs=${video.durationMs} folder=${video.folderName} rel=${video.relativePath} inMovies=$isInPriorityMovieFolder hardExcluded=$isHardExcluded ignored=$isExplicitlyIgnored excluded=$isExplicitlyExcludedFolder mode=${latestSettings.movieMetadataMode.name} reason=\"${detection?.reason.orEmpty()}\" target=$routeTarget$callerSuffix"
+        )
+        if (shouldOpenDetail) {
+            activePlayingVideo = null
+            movieDetailTargetVideo = video
+            movieDetailPlaylist = playlist
+            movieDetailReturnScreen = returnScreen
+            overlayScreen = ActiveOverlayScreen.MOVIE_DETAIL
+        } else {
+            launchPlayer(
+                video = video,
+                playlist = playlist,
+                forceResumeOnStart = forceResumeIfPlayer,
+                launchSource = "openVideoOrMovieDetail:$source"
+            )
         }
     }
 
@@ -1142,6 +1237,9 @@ fun AuraPlayerApp(
                 }
                 runCatching {
                     File(activity.cacheDir, "image_cache").deleteRecursively()
+                }
+                runCatching {
+                    MovieMetadataCacheStore(activity.applicationContext).clearAll()
                 }
             }
             refreshAllVideos(autoSeedIfEmpty = false)
@@ -1415,6 +1513,11 @@ fun AuraPlayerApp(
                 }
             }
         }
+    }
+
+    // Pre-warm the process-wide TMDb metadata LruCache from disk so MovieDetailScreen renders instantly.
+    LaunchedEffect(Unit) {
+        MovieMetadataCacheStore(activity.applicationContext).warmUp()
     }
 
     // One-time post-update "What's New" auto-popup when BuildConfig.VERSION_NAME changes
@@ -1769,28 +1872,60 @@ fun AuraPlayerApp(
         videoRepository.collectAvailableStorageDirectories(allVideos, extraCreatedFolders)
     }
 
-    val usePitchBlackRoot = isInPictureInPictureMode ||
-        activePlayingVideo != null ||
-        pendingExternalVideoRequest != null
+    val usePitchBlackRoot = isInPictureInPictureMode || pendingExternalVideoRequest != null
+    val rootBaseColor = when {
+        usePitchBlackRoot -> Color.Black
+        palette.isDark -> Color(0xFF0A1124)
+        else -> Color(0xFFF2F6FD)
+    }
+    LaunchedEffect(rootBaseColor) {
+        val resolvedArgb = android.graphics.Color.rgb(
+            (rootBaseColor.red * 255f).toInt(),
+            (rootBaseColor.green * 255f).toInt(),
+            (rootBaseColor.blue * 255f).toInt()
+        )
+        (activity as? MainActivity)?.updateResolvedRootBackgroundColor(resolvedArgb)
+        activity.window.decorView.setBackgroundColor(resolvedArgb)
+    }
+    LaunchedEffect(overlayScreen, pendingAnalyticsReturnCleanup) {
+        if (overlayScreen == ActiveOverlayScreen.STORAGE_ANALYTICS && pendingAnalyticsReturnCleanup) {
+            kotlinx.coroutines.delay(200L)
+            if (overlayScreen == ActiveOverlayScreen.STORAGE_ANALYTICS && pendingAnalyticsReturnCleanup) {
+                currentTreePath = ""
+                selectedFlatFolderPath = null
+                openedAnalyticsTreePath = null
+                folderReturnOverlayScreen = ActiveOverlayScreen.NONE
+                libraryReturnOverlayScreen = ActiveOverlayScreen.NONE
+                selectedTab = MainNavTab.HOME
+                pendingAnalyticsReturnCleanup = false
+            }
+        }
+    }
     var lastActivePlayingVideo by remember { mutableStateOf<VideoItem?>(null) }
     if (activePlayingVideo != null) {
         lastActivePlayingVideo = activePlayingVideo
     }
+    var lastMovieDetailTargetVideo by remember { mutableStateOf<VideoItem?>(null) }
+    if (movieDetailTargetVideo != null) {
+        lastMovieDetailTargetVideo = movieDetailTargetVideo
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(if (usePitchBlackRoot) Color.Black else Color.Transparent)
+            .background(rootBaseColor)
     ) {
         AnimatedContent(
             targetState = when {
                 pendingExternalVideoRequest != null -> "PREPARING_EXTERNAL"
                 activePlayingVideo != null -> "PLAYER"
                 overlayScreen == ActiveOverlayScreen.MEDIA_INFO && mediaInfoTargetVideo != null -> "MEDIA_INFO"
+                overlayScreen == ActiveOverlayScreen.MOVIE_DETAIL && movieDetailTargetVideo != null -> "MOVIE_DETAIL"
                 overlayScreen == ActiveOverlayScreen.CODEC_DIAGNOSTICS -> "CODECS"
                 overlayScreen == ActiveOverlayScreen.APPEARANCE_SETTINGS -> "APPEARANCE_SETTINGS"
                 overlayScreen == ActiveOverlayScreen.LIQUID_GLASS_SETTINGS -> "LIQUID_GLASS_SETTINGS"
                 overlayScreen == ActiveOverlayScreen.PRIVATE_FOLDER_SETTINGS -> "PRIVATE_FOLDER_SETTINGS"
                 overlayScreen == ActiveOverlayScreen.FOLDER_SETTINGS -> "FOLDER_SETTINGS"
+                overlayScreen == ActiveOverlayScreen.STORAGE_ANALYTICS -> "STORAGE_ANALYTICS"
                 overlayScreen == ActiveOverlayScreen.PLAYER_SETTINGS -> "PLAYER_SETTINGS"
                 overlayScreen == ActiveOverlayScreen.GESTURE_SETTINGS -> "GESTURE_SETTINGS"
                 overlayScreen == ActiveOverlayScreen.ABOUT -> "ABOUT"
@@ -1805,21 +1940,68 @@ fun AuraPlayerApp(
                         fadeIn(snap()) togetherWith fadeOut(snap())
                     }
                     targetState == "PLAYER" -> {
-                        (fadeIn(tween(durationMillis = 220, easing = FastOutSlowInEasing)) +
-                            scaleIn(initialScale = 0.95f, animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing))) togetherWith
-                            (fadeOut(tween(durationMillis = 180, easing = FastOutSlowInEasing)) +
-                                scaleOut(targetScale = 0.98f, animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)))
+                        ContentTransform(
+                            targetContentEnter = fadeIn(tween(durationMillis = 140, easing = FastOutSlowInEasing)),
+                            initialContentExit = fadeOut(snap(delayMillis = 140)),
+                            targetContentZIndex = 1f
+                        )
                     }
                     initialState == "PLAYER" -> {
-                        (fadeIn(tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
-                            scaleIn(initialScale = 0.97f, animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing))) togetherWith
-                            (fadeOut(tween(durationMillis = 180, easing = FastOutSlowInEasing)) +
-                                scaleOut(targetScale = 0.95f, animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)))
+                        ContentTransform(
+                            targetContentEnter = fadeIn(snap()),
+                            initialContentExit = fadeOut(tween(durationMillis = 100, easing = FastOutSlowInEasing)),
+                            targetContentZIndex = -1f
+                        )
+                    }
+                    targetState == "STORAGE_ANALYTICS" && initialState != "SETTINGS" -> {
+                        fadeIn(tween(durationMillis = 150, easing = FastOutSlowInEasing)) togetherWith
+                            fadeOut(snap(delayMillis = 150))
+                    }
+                    targetState == "MOVIE_DETAIL" && initialState != "PLAYER" && initialState != "MEDIA_INFO" -> {
+                        val reduceMotion = runCatching {
+                            android.provider.Settings.Global.getFloat(
+                                activity.contentResolver,
+                                android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+                                1f
+                            ) <= 0f
+                        }.getOrDefault(false)
+                        if (reduceMotion) {
+                            fadeIn(snap()) togetherWith fadeOut(snap())
+                        } else {
+                            ContentTransform(
+                                targetContentEnter = fadeIn(tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
+                                    slideInHorizontally(tween(durationMillis = 210, easing = FastOutSlowInEasing)) { fullWidth ->
+                                        (fullWidth * 0.04f).toInt()
+                                    },
+                                initialContentExit = fadeOut(tween(durationMillis = 180, easing = FastOutSlowInEasing)),
+                                targetContentZIndex = 1f
+                            )
+                        }
+                    }
+                    initialState == "MOVIE_DETAIL" && targetState != "PLAYER" && targetState != "MEDIA_INFO" -> {
+                        val reduceMotion = runCatching {
+                            android.provider.Settings.Global.getFloat(
+                                activity.contentResolver,
+                                android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+                                1f
+                            ) <= 0f
+                        }.getOrDefault(false)
+                        if (reduceMotion) {
+                            fadeIn(snap()) togetherWith fadeOut(snap())
+                        } else {
+                            ContentTransform(
+                                targetContentEnter = fadeIn(tween(durationMillis = 180, easing = FastOutSlowInEasing)),
+                                initialContentExit = fadeOut(tween(durationMillis = 190, easing = FastOutSlowInEasing)) +
+                                    slideOutHorizontally(tween(durationMillis = 200, easing = FastOutSlowInEasing)) { fullWidth ->
+                                        (fullWidth * 0.04f).toInt()
+                                    },
+                                targetContentZIndex = -1f
+                            )
+                        }
                     }
                     else -> {
-                        (fadeIn(tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
-                            scaleIn(initialScale = 0.98f, animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing))) togetherWith
-                            fadeOut(tween(durationMillis = 150, easing = FastOutSlowInEasing))
+                        fadeIn(tween(durationMillis = 180, easing = FastOutSlowInEasing)) togetherWith
+                            fadeOut(snap(delayMillis = 180))
                     }
                 }
             },
@@ -1841,6 +2023,9 @@ fun AuraPlayerApp(
                                 fallbackSavedPosMs = settings.playbackPositionsMs[playing.id] ?: 0L
                             ),
                             forceResumeOnStart = forceResumeOnPlayerStart,
+                            initialPreferredAudioLang = pendingPlaybackTrackParams.preferredAudioLang,
+                            initialPreferredSubtitleLang = pendingPlaybackTrackParams.preferredSubtitleLang,
+                            initialSubtitlesDisabled = pendingPlaybackTrackParams.disableSubtitles,
                             isInPictureInPictureMode = isInPictureInPictureMode,
                             onSavePlaybackProgress = { vid, posMs, totalDurationMs, isPlaybackEnded ->
                                 val effectiveDur = totalDurationMs.takeIf { it > 0L } ?: vid.durationMs.coerceAtLeast(0L)
@@ -1894,6 +2079,7 @@ fun AuraPlayerApp(
                             onClosePlayer = {
                                 isPlayerPlaybackActive = false
                                 forceResumeOnPlayerStart = false
+                                pendingPlaybackTrackParams = MovieDetailPlaybackParams()
                                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                                 activePlayingVideo = null
                             }
@@ -1922,7 +2108,8 @@ fun AuraPlayerApp(
                                 MediaInfoScreen(
                                     video = target,
                                     onBack = {
-                                        overlayScreen = ActiveOverlayScreen.NONE
+                                        overlayScreen = mediaInfoReturnScreen
+                                        mediaInfoReturnScreen = ActiveOverlayScreen.NONE
                                         mediaInfoTargetVideo = null
                                     },
                                     onShowMessage = { msg ->
@@ -1932,6 +2119,138 @@ fun AuraPlayerApp(
                             }
                         }
                     }
+                }
+            }
+            "MOVIE_DETAIL" -> {
+                val detailSurfaceColor = if (palette.isDark) Color(0xFF0A1124) else Color(0xFFF2F6FD)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(detailSurfaceColor)
+                ) {
+                (movieDetailTargetVideo ?: lastMovieDetailTargetVideo)?.let { target ->
+                    val favoritesPlaylist = playlists.find { it.id == PlaylistRepository.FAVORITES_ID }
+                    val sourceQueue = movieDetailPlaylist.ifEmpty { allVideos }
+                    val eligibleQueue = remember(
+                        sourceQueue,
+                        settings.movieMetadataMode,
+                        settings.ignoredMetadataVideoIds,
+                        settings.manualMovieVideoIds,
+                        settings.movieMetadataExcludedFolders,
+                        settings.userMarkedMovieFolders
+                    ) {
+                        val filtered = sourceQueue.filter { item ->
+                            item.id == target.id ||
+                                runCatching { MovieDetectionEngine.evaluate(item, settings).isEligible }.getOrDefault(false)
+                        }.distinctBy { it.id }
+                        if (filtered.isEmpty()) listOf(target) else filtered
+                    }
+                    val initialMovieIndex = remember(eligibleQueue, target.id) {
+                        eligibleQueue.indexOfFirst { it.id == target.id }.coerceAtLeast(0)
+                    }
+                    val isFav = favoritesPlaylist?.videoIds?.contains(target.id) == true
+                    val isWatched = target.id in settings.watchedVideoIds
+                    val savedPos = playbackProgress.savedPositionMsFor(
+                        video = target,
+                        fallbackSavedPosMs = settings.playbackPositionsMs[target.id] ?: 0L
+                    )
+                    MovieDetailScreen(
+                        video = target,
+                        playlist = sourceQueue,
+                        movieQueue = eligibleQueue,
+                        initialIndex = initialMovieIndex,
+                        settings = settings,
+                        savedPositionMs = savedPos,
+                        isFavorite = isFav,
+                        isWatched = isWatched,
+                        savedPositionMsFor = { vid ->
+                            playbackProgress.savedPositionMsFor(
+                                video = vid,
+                                fallbackSavedPosMs = settings.playbackPositionsMs[vid.id] ?: 0L
+                            )
+                        },
+                        isFavoriteFor = { vid ->
+                            favoritesPlaylist?.videoIds?.contains(vid.id) == true
+                        },
+                        isWatchedFor = { vid ->
+                            vid.id in settings.watchedVideoIds
+                        },
+                        onCurrentMovieChanged = { settledVideo ->
+                            if (overlayScreen == ActiveOverlayScreen.MOVIE_DETAIL &&
+                                movieDetailTargetVideo?.id != settledVideo.id
+                            ) {
+                                movieDetailTargetVideo = settledVideo
+                            }
+                        },
+                        onPlayMovie = { vid, list, forceResume, trackParams ->
+                            movieDetailTargetVideo = vid
+                            launchPlayer(
+                                video = vid,
+                                playlist = list,
+                                forceResumeOnStart = forceResume,
+                                trackParams = trackParams,
+                                launchSource = "MovieDetailScreen.onPlayMovie"
+                            )
+                        },
+                        onToggleFavorite = { vid ->
+                            val currentlyFav = favoritesPlaylist?.videoIds?.contains(vid.id) == true
+                            coroutineScope.launch {
+                                if (currentlyFav) {
+                                    playlistRepository.removeVideoFromPlaylist(
+                                        PlaylistRepository.FAVORITES_ID,
+                                        vid.id
+                                    )
+                                    vaultToastEvent = VaultToastEvent("Removed from Favorites", VaultToastType.INFO)
+                                } else {
+                                    playlistRepository.addVideosToPlaylists(
+                                        setOf(PlaylistRepository.FAVORITES_ID),
+                                        listOf(vid.id)
+                                    )
+                                    vaultToastEvent = VaultToastEvent("Added to Favorites", VaultToastType.INFO)
+                                }
+                            }
+                        },
+                        onToggleWatched = { vid ->
+                            val currentlyWatched = vid.id in settings.watchedVideoIds
+                            coroutineScope.launch {
+                                settingsStore.setVideoWatched(vid.id, !currentlyWatched)
+                                vaultToastEvent = VaultToastEvent(
+                                    if (!currentlyWatched) "Marked as watched" else "Marked as unwatched",
+                                    VaultToastType.INFO
+                                )
+                            }
+                        },
+                        onToggleIgnoreMetadata = { vid, ignore ->
+                            coroutineScope.launch {
+                                settingsStore.setVideoMetadataIgnored(vid.id, ignore)
+                                vaultToastEvent = VaultToastEvent(
+                                    if (ignore) "Metadata lookup disabled for this video"
+                                    else "Metadata lookup re-enabled",
+                                    VaultToastType.INFO
+                                )
+                            }
+                        },
+                        onOpenTechnicalInfo = { vid ->
+                            mediaInfoTargetVideo = vid
+                            mediaInfoReturnScreen = ActiveOverlayScreen.MOVIE_DETAIL
+                            overlayScreen = ActiveOverlayScreen.MEDIA_INFO
+                        },
+                        onShareVideo = { vid ->
+                            shareVideos(listOf(vid))
+                        },
+                        onMoveToVault = { vid ->
+                            pendingVaultConfirmationVideos = listOf(vid)
+                        },
+                        onBack = {
+                            overlayScreen = movieDetailReturnScreen
+                            movieDetailReturnScreen = ActiveOverlayScreen.NONE
+                            movieDetailTargetVideo = null
+                        },
+                        onShowCapsuleToast = { msg ->
+                            vaultToastEvent = VaultToastEvent(msg, VaultToastType.INFO)
+                        }
+                    )
+                }
                 }
             }
             "CODECS" -> {
@@ -2063,9 +2382,126 @@ fun AuraPlayerApp(
                                 },
                                 onClearMetadataCache = { clearMetadataCache() },
                                 onMarkAllAsSeen = { markAllVideosAsSeen() },
+                                onUpdateMovieMetadataMode = { mode ->
+                                    coroutineScope.launch { settingsStore.setMovieMetadataMode(mode) }
+                                },
+                                onUpdateMovieMetadataExcludedFolders = { excluded ->
+                                    coroutineScope.launch { settingsStore.setMovieMetadataExcludedFolders(excluded) }
+                                },
+                                onUpdateCustomTmdbApiKey = { key ->
+                                    coroutineScope.launch { settingsStore.setCustomTmdbApiKey(key) }
+                                },
                                 onBack = { overlayScreen = ActiveOverlayScreen.SETTINGS },
                                 onShowCapsuleToast = { msg ->
                                     vaultToastEvent = VaultToastEvent(msg, VaultToastType.RESCAN)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+            "STORAGE_ANALYTICS" -> {
+                PastelMeshBackground(modifier = Modifier.fillMaxSize()) {
+                    Scaffold(
+                        containerColor = Color.Transparent,
+                        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                        snackbarHost = {
+                            LiquidGlassCapsuleSnackbarHost(
+                                hostState = snackbarHostState,
+                                modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                            )
+                        }
+                    ) { paddingValues ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(paddingValues)
+                        ) {
+                            StorageAnalyticsScreen(
+                                videos = allVideos,
+                                folders = folders,
+                                mountedStorageVolumes = mountedStorageVolumes,
+                                vaultManager = vaultManager,
+                                hapticFeedbackEnabled = settings.hapticFeedbackEnabled,
+                                onOpenFolder = { folder ->
+                                    val volId = folder.videos.firstOrNull()?.storageVolumeId
+                                    if (!volId.isNullOrBlank()) {
+                                        selectedStorageVolumeId = volId
+                                    }
+                                    pendingAnalyticsReturnCleanup = false
+                                    libraryReturnOverlayScreen = ActiveOverlayScreen.NONE
+                                    selectedTab = MainNavTab.HOME
+                                    folderReturnOverlayScreen = ActiveOverlayScreen.STORAGE_ANALYTICS
+                                    if (settings.viewMode == LibraryViewMode.TREE) {
+                                        val norm = folder.path.trim('/')
+                                        currentTreePath = norm
+                                        openedAnalyticsTreePath = norm
+                                        selectedFlatFolderPath = null
+                                    } else {
+                                        selectedFlatFolderPath = folder.path
+                                        openedAnalyticsTreePath = folder.path
+                                        currentTreePath = ""
+                                    }
+                                    overlayScreen = ActiveOverlayScreen.NONE
+                                },
+                                onOpenLibrary = {
+                                    pendingAnalyticsReturnCleanup = false
+                                    folderReturnOverlayScreen = ActiveOverlayScreen.NONE
+                                    openedAnalyticsTreePath = null
+                                    libraryReturnOverlayScreen = ActiveOverlayScreen.STORAGE_ANALYTICS
+                                    selectedTab = MainNavTab.ALL_VIDEOS
+                                    overlayScreen = ActiveOverlayScreen.NONE
+                                },
+                                onOpenVault = {
+                                    pendingAnalyticsReturnCleanup = false
+                                    vaultReturnScreen = ActiveOverlayScreen.STORAGE_ANALYTICS
+                                    overlayScreen = ActiveOverlayScreen.VAULT
+                                    if (!isVaultUnlocked &&
+                                        settings.biometricVaultLockEnabled &&
+                                        BiometricAuth.hasCustomVaultPin(activity)
+                                    ) {
+                                        triggerVaultAuthentication()
+                                    }
+                                },
+                                onPlayVideo = { vid, list ->
+                                    launchPlayer(vid, list)
+                                },
+                                onRequestDeleteVideos = { targets ->
+                                    if (targets.isNotEmpty()) {
+                                        pendingDeleteVideos = targets
+                                    }
+                                },
+                                onConfirmDeleteVideos = { targets ->
+                                    if (targets.isNotEmpty()) {
+                                        deletePublicVideos(targets)
+                                    }
+                                },
+                                onClearThumbnailCache = {
+                                    withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            val loader = Coil.imageLoader(activity.applicationContext)
+                                            loader.memoryCache?.clear()
+                                            loader.diskCache?.clear()
+                                        }
+                                        runCatching {
+                                            ThumbnailCacheManager.clearMemoryCache()
+                                            ThumbnailCacheManager.getDiskCacheDir(activity).deleteRecursively()
+                                        }
+                                        runCatching {
+                                            File(activity.cacheDir, "image_cache").deleteRecursively()
+                                        }
+                                    }
+                                    ThumbnailCacheManager.invalidateFailedAndMemoryCache(activity.applicationContext)
+                                },
+                                onRescanLibrary = {
+                                    coroutineScope.launch {
+                                        videoRepository.triggerMediaScannerOnPrimaryStorage()
+                                        refreshAllVideos(autoSeedIfEmpty = false)
+                                    }
+                                },
+                                onBack = { overlayScreen = ActiveOverlayScreen.SETTINGS },
+                                onShowCapsuleToast = { msg ->
+                                    vaultToastEvent = VaultToastEvent(msg, VaultToastType.INFO)
                                 }
                             )
                         }
@@ -2242,6 +2678,10 @@ fun AuraPlayerApp(
                         ) {
                             LiquidGlassSettingsScreen(
                                 config = liquidGlassConfig,
+                                toggleMotionStyle = settings.toggleMotionStyle,
+                                onUpdateToggleMotionStyle = { style ->
+                                    coroutineScope.launch { settingsStore.setToggleMotionStyle(style) }
+                                },
                                 onUpdateEnabled = { v ->
                                     onOptimisticGlassConfig(liquidGlassConfig.copy(enabled = v))
                                     coroutineScope.launch { liquidGlassPrefs.setEnabled(v) }
@@ -2403,6 +2843,7 @@ fun AuraPlayerApp(
                                     overlayScreen = ActiveOverlayScreen.LIQUID_GLASS_SETTINGS
                                 },
                                 onOpenFolderSettings = { overlayScreen = ActiveOverlayScreen.FOLDER_SETTINGS },
+                                onOpenStorageAnalytics = { overlayScreen = ActiveOverlayScreen.STORAGE_ANALYTICS },
                                 onOpenPlayerSettings = { overlayScreen = ActiveOverlayScreen.PLAYER_SETTINGS },
                                 onOpenGestureSettings = { overlayScreen = ActiveOverlayScreen.GESTURE_SETTINGS },
                                 onOpenPrivateFolderSettings = {
@@ -2575,7 +3016,11 @@ fun AuraPlayerApp(
                             onImportVideosToVault = { selectedVideos ->
                                 moveVideosToVaultBatch(selectedVideos)
                             },
-                            onBack = { overlayScreen = ActiveOverlayScreen.NONE }
+                            onBack = {
+                                val target = vaultReturnScreen
+                                vaultReturnScreen = ActiveOverlayScreen.NONE
+                                overlayScreen = target
+                            }
                         )
                     }
                 }
@@ -2602,14 +3047,36 @@ fun AuraPlayerApp(
                             showWifiTransferSheet = true
                         },
                         onPlayVideo = { vid, list ->
-                            launchPlayer(vid, list)
+                            openVideoOrMovieDetail(
+                                video = vid,
+                                playlist = list,
+                                returnScreen = ActiveOverlayScreen.NONE,
+                                source = "tv_home"
+                            )
+                        },
+                        onOpenMovieDetails = { vid, list ->
+                            movieDetailTargetVideo = vid
+                            movieDetailPlaylist = list
+                            movieDetailReturnScreen = ActiveOverlayScreen.NONE
+                            overlayScreen = ActiveOverlayScreen.MOVIE_DETAIL
                         },
                         onResumeContinueWatching = { vid ->
-                            launchPlayer(vid, allVideos, forceResumeOnStart = true)
+                            openVideoOrMovieDetail(
+                                video = vid,
+                                playlist = allVideos,
+                                returnScreen = ActiveOverlayScreen.NONE,
+                                forceResumeIfPlayer = true,
+                                source = "tv_continue_watching"
+                            )
                         }
                     )
                 } else {
-                Box(modifier = Modifier.fillMaxSize()) {
+                val mainSurfaceColor = if (palette.isDark) Color(0xFF0A1124) else Color(0xFFF2F6FD)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(mainSurfaceColor)
+                ) {
                     PastelMeshBackground(modifier = Modifier.fillMaxSize()) {
                         Scaffold(
                             containerColor = Color.Transparent,
@@ -2634,13 +3101,36 @@ fun AuraPlayerApp(
                                 )
                             BackHandler(enabled = selectedVideoIds.isEmpty() && isDrilledInSubFolder) {
                                 if (settings.viewMode == LibraryViewMode.TREE && currentTreePath.trim('/').isNotEmpty()) {
-                                    currentTreePath = DirectoryTreeBuilder.getParentPath(currentTreePath)
+                                    val cur = currentTreePath.trim('/')
+                                    if (folderReturnOverlayScreen == ActiveOverlayScreen.STORAGE_ANALYTICS &&
+                                        cur == openedAnalyticsTreePath
+                                    ) {
+                                        pendingAnalyticsReturnCleanup = true
+                                        overlayScreen = ActiveOverlayScreen.STORAGE_ANALYTICS
+                                    } else {
+                                        currentTreePath = DirectoryTreeBuilder.getParentPath(currentTreePath)
+                                    }
                                 } else if (settings.viewMode == LibraryViewMode.FOLDER && selectedFlatFolderPath != null) {
-                                    selectedFlatFolderPath = null
+                                    val cur = selectedFlatFolderPath
+                                    if (folderReturnOverlayScreen == ActiveOverlayScreen.STORAGE_ANALYTICS &&
+                                        cur == openedAnalyticsTreePath
+                                    ) {
+                                        pendingAnalyticsReturnCleanup = true
+                                        overlayScreen = ActiveOverlayScreen.STORAGE_ANALYTICS
+                                    } else {
+                                        selectedFlatFolderPath = null
+                                    }
                                 }
                             }
                             BackHandler(enabled = selectedVideoIds.isEmpty() && !isDrilledInSubFolder && selectedTab != MainNavTab.HOME) {
-                                selectedTab = MainNavTab.HOME
+                                if (selectedTab == MainNavTab.ALL_VIDEOS &&
+                                    libraryReturnOverlayScreen == ActiveOverlayScreen.STORAGE_ANALYTICS
+                                ) {
+                                    pendingAnalyticsReturnCleanup = true
+                                    overlayScreen = ActiveOverlayScreen.STORAGE_ANALYTICS
+                                } else {
+                                    selectedTab = MainNavTab.HOME
+                                }
                             }
 
                             HomeScreen(
@@ -2694,7 +3184,24 @@ fun AuraPlayerApp(
                                 },
                                 onOpenMediaInfo = { target ->
                                     mediaInfoTargetVideo = target
+                                    mediaInfoReturnScreen = ActiveOverlayScreen.NONE
                                     overlayScreen = ActiveOverlayScreen.MEDIA_INFO
+                                },
+                                onOpenMovieDetails = { target ->
+                                    movieDetailTargetVideo = target
+                                    movieDetailPlaylist = allVideos
+                                    movieDetailReturnScreen = ActiveOverlayScreen.NONE
+                                    overlayScreen = ActiveOverlayScreen.MOVIE_DETAIL
+                                },
+                                onToggleIgnoreMetadata = { target, ignore ->
+                                    coroutineScope.launch {
+                                        settingsStore.setVideoMetadataIgnored(target.id, ignore)
+                                        vaultToastEvent = VaultToastEvent(
+                                            if (ignore) "Metadata lookup ignored for video"
+                                            else "Video treated as movie for metadata",
+                                            VaultToastType.INFO
+                                        )
+                                    }
                                 },
                                 onShareSelected = {
                                     shareVideos(selectedVideos)
@@ -2703,6 +3210,7 @@ fun AuraPlayerApp(
                                 onSearchQueryChange = { searchQuery = it },
                                 onOpenSortSheet = { showSortOptionsSheet = true },
                                 onOpenVault = {
+                                    vaultReturnScreen = ActiveOverlayScreen.NONE
                                     overlayScreen = ActiveOverlayScreen.VAULT
                                     if (!isVaultUnlocked &&
                                         settings.biometricVaultLockEnabled &&
@@ -2718,14 +3226,49 @@ fun AuraPlayerApp(
                                 onMarkAllAsSeen = { markAllVideosAsSeen() },
                                 onNavigateToTreePath = { path -> currentTreePath = path.trim('/') },
                                 onNavigateUpTree = {
-                                    currentTreePath = if (currentTreePath.trim('/').isNotEmpty()) {
-                                        DirectoryTreeBuilder.getParentPath(currentTreePath)
+                                    val cur = currentTreePath.trim('/')
+                                    if (cur.isNotEmpty() &&
+                                        folderReturnOverlayScreen == ActiveOverlayScreen.STORAGE_ANALYTICS &&
+                                        cur == openedAnalyticsTreePath
+                                    ) {
+                                        pendingAnalyticsReturnCleanup = true
+                                        overlayScreen = ActiveOverlayScreen.STORAGE_ANALYTICS
                                     } else {
-                                        ""
+                                        currentTreePath = if (cur.isNotEmpty()) {
+                                            DirectoryTreeBuilder.getParentPath(currentTreePath)
+                                        } else {
+                                            ""
+                                        }
                                     }
                                 },
-                                onSelectFlatFolder = { path -> selectedFlatFolderPath = path },
+                                onSelectFlatFolder = { path ->
+                                    val prev = selectedFlatFolderPath
+                                    if (path == null &&
+                                        folderReturnOverlayScreen == ActiveOverlayScreen.STORAGE_ANALYTICS &&
+                                        prev == openedAnalyticsTreePath
+                                    ) {
+                                        pendingAnalyticsReturnCleanup = true
+                                        overlayScreen = ActiveOverlayScreen.STORAGE_ANALYTICS
+                                    } else {
+                                        selectedFlatFolderPath = path
+                                    }
+                                },
+                                canNavigateBackToParent = libraryReturnOverlayScreen == ActiveOverlayScreen.STORAGE_ANALYTICS,
+                                onNavigateBackToParent = {
+                                    if (libraryReturnOverlayScreen == ActiveOverlayScreen.STORAGE_ANALYTICS) {
+                                        pendingAnalyticsReturnCleanup = true
+                                        overlayScreen = ActiveOverlayScreen.STORAGE_ANALYTICS
+                                    }
+                                },
                                 onPlayVideo = { vid, list ->
+                                    openVideoOrMovieDetail(
+                                        video = vid,
+                                        playlist = list,
+                                        returnScreen = ActiveOverlayScreen.NONE,
+                                        source = "folder_or_list"
+                                    )
+                                },
+                                onPlayVideoNow = { vid, list ->
                                     launchPlayer(vid, list)
                                 },
                                 onResumeLastPlayed = {
@@ -2774,7 +3317,13 @@ fun AuraPlayerApp(
                                 selectedQuickFilter = selectedQuickFilter,
                                 onSelectQuickFilter = { selectedQuickFilter = it },
                                 onResumeContinueWatching = { vid ->
-                                    launchPlayer(vid, allVideos, forceResumeOnStart = true)
+                                    openVideoOrMovieDetail(
+                                        video = vid,
+                                        playlist = allVideos,
+                                        returnScreen = ActiveOverlayScreen.NONE,
+                                        forceResumeIfPlayer = true,
+                                        source = "continue_watching"
+                                    )
                                 },
                                 onDismissContinueWatching = { vid ->
                                     coroutineScope.launch {
@@ -2795,7 +3344,44 @@ fun AuraPlayerApp(
                                     showWifiTransferSheet = true
                                 },
                                 onPlayEpisodeWithResume = { vid, list, forceResume ->
-                                    launchPlayer(vid, list, forceResumeOnStart = forceResume)
+                                    val latestSettings = currentSettings
+                                    val detection = runCatching { MovieDetectionEngine.evaluate(vid, latestSettings) }.getOrNull()
+                                    val isHardExcluded = MovieDetectionEngine.isHardExcludedCapture(vid)
+                                    val isInPriorityMovieFolder = MovieDetectionEngine.isInsidePriorityMovieFolder(vid)
+                                    val isExplicitlyIgnored = vid.id in latestSettings.ignoredMetadataVideoIds &&
+                                        vid.id !in latestSettings.manualMovieVideoIds
+                                    val isExplicitlyExcludedFolder = detection?.isExcluded == true
+                                    val shouldOpenDetail = detection?.isEligible == true &&
+                                        (detection.isDirectPriorityFolder || detection.isManuallyOverridden)
+                                    val routeTarget = if (shouldOpenDetail) "MovieDetailScreen" else "VideoPlayerScreen"
+                                    val callerSuffix = if (!shouldOpenDetail && isInPriorityMovieFolder && !isHardExcluded) {
+                                        val callerTrace = Throwable().stackTrace
+                                            .drop(1)
+                                            .filter { it.className.startsWith("com.istiak.auraplayer") }
+                                            .take(8)
+                                            .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+                                        " caller=[$callerTrace]"
+                                    } else {
+                                        ""
+                                    }
+                                    android.util.Log.i(
+                                        "AuraMovieRoute",
+                                        "videoId=${vid.id} title=${vid.displayName.ifBlank { vid.title }} source=series_sheet durationMs=${vid.durationMs} folder=${vid.folderName} rel=${vid.relativePath} inMovies=$isInPriorityMovieFolder hardExcluded=$isHardExcluded ignored=$isExplicitlyIgnored excluded=$isExplicitlyExcludedFolder mode=${latestSettings.movieMetadataMode.name} reason=\"${detection?.reason.orEmpty()}\" target=$routeTarget$callerSuffix"
+                                    )
+                                    if (shouldOpenDetail) {
+                                        activePlayingVideo = null
+                                        movieDetailTargetVideo = vid
+                                        movieDetailPlaylist = list
+                                        movieDetailReturnScreen = ActiveOverlayScreen.NONE
+                                        overlayScreen = ActiveOverlayScreen.MOVIE_DETAIL
+                                    } else {
+                                        launchPlayer(
+                                            video = vid,
+                                            playlist = list,
+                                            forceResumeOnStart = forceResume,
+                                            launchSource = "onPlayEpisodeWithResume"
+                                        )
+                                    }
                                 }
                             )
 
@@ -2852,6 +3438,10 @@ fun AuraPlayerApp(
                                 LiquidGlassBottomNavPill(
                                     selectedTab = selectedTab,
                                     onSelectTab = { tab ->
+                                        libraryReturnOverlayScreen = ActiveOverlayScreen.NONE
+                                        folderReturnOverlayScreen = ActiveOverlayScreen.NONE
+                                        openedAnalyticsTreePath = null
+                                        pendingAnalyticsReturnCleanup = false
                                         if (tab == MainNavTab.HOME && selectedTab == MainNavTab.HOME) {
                                             currentTreePath = ""
                                             selectedFlatFolderPath = null

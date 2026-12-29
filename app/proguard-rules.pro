@@ -33,3 +33,5 @@
 -keep class com.istiak.auraplayer.SeekThumbnailProvider { *; }
 -keep class com.istiak.auraplayer.ThumbnailCacheManager { *; }
 -keep class com.istiak.auraplayer.VideoThumbnailFetcher { *; }
+-keep class com.istiak.auraplayer.SeekableMatroskaExtractor { *; }
+-keep class com.istiak.auraplayer.ClusterAlignedMkvSeekMap { *; }

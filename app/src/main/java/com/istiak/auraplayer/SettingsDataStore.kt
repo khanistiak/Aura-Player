@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.istiak.auraplayer.ui.components.ToggleMotionStyle
 import com.istiak.auraplayer.ui.theme.AppThemePalette
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -153,6 +154,27 @@ enum class DisplayField(val label: String, val defaultEnabled: Boolean) {
     }
 }
 
+enum class MovieMetadataMode(val label: String, val subtitle: String) {
+    SMART_AUTO(
+        label = "Smart Auto-Detect",
+        subtitle = "Priority folders + 45m+ movies with year or release tags"
+    ),
+    MOVIES_ONLY(
+        label = "Movies Folder Only",
+        subtitle = "Only enrich videos inside Movies, Films, or Cinema folders"
+    ),
+    OFF(
+        label = "Off",
+        subtitle = "Disable automatic online movie metadata lookup"
+    );
+
+    companion object {
+        fun fromStored(value: String?): MovieMetadataMode {
+            return entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: SMART_AUTO
+        }
+    }
+}
+
 data class AppSettingsState(
     // Appearance & Library
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -242,7 +264,16 @@ data class AppSettingsState(
     val notifiedUpdateVersion: String = "",
     val dismissedUpdateVersion: String = "",
     val lastNotifiedUpdateTag: String = notifiedUpdateVersion,
-    val lastDismissedOrInstalledTag: String = dismissedUpdateVersion
+    val lastDismissedOrInstalledTag: String = dismissedUpdateVersion,
+
+    // Movie Metadata & Detail View
+    val movieMetadataMode: MovieMetadataMode = MovieMetadataMode.SMART_AUTO,
+    val movieMetadataExcludedFolders: Set<String> = emptySet(),
+    val userMarkedMovieFolders: Set<String> = emptySet(),
+    val manualMovieVideoIds: Set<Long> = emptySet(),
+    val ignoredMetadataVideoIds: Set<Long> = emptySet(),
+    val customTmdbApiKey: String = "",
+    val toggleMotionStyle: ToggleMotionStyle = ToggleMotionStyle.SQUEEZE
 ) {
     val defaultResumePlayback: Boolean
         get() = resumePlaybackMode == ResumePlaybackMode.RESUME
@@ -341,6 +372,14 @@ class SettingsDataStore(private val context: Context) {
         val DISMISSED_UPDATE_VERSION = stringPreferencesKey("dismissed_update_version")
         val LAST_NOTIFIED_UPDATE_TAG = stringPreferencesKey("last_notified_update_tag")
         val LAST_DISMISSED_OR_INSTALLED_TAG = stringPreferencesKey("last_dismissed_or_installed_tag")
+
+        val MOVIE_METADATA_MODE = stringPreferencesKey("movie_metadata_mode")
+        val MOVIE_METADATA_EXCLUDED_FOLDERS = stringSetPreferencesKey("movie_metadata_excluded_folders")
+        val USER_MARKED_MOVIE_FOLDERS = stringSetPreferencesKey("user_marked_movie_folders")
+        val MANUAL_MOVIE_VIDEO_IDS = stringSetPreferencesKey("manual_movie_video_ids")
+        val IGNORED_METADATA_VIDEO_IDS = stringSetPreferencesKey("ignored_metadata_video_ids")
+        val CUSTOM_TMDB_API_KEY = stringPreferencesKey("custom_tmdb_api_key")
+        val TOGGLE_MOTION_STYLE = stringPreferencesKey("toggle_motion_style")
     }
 
     val settingsFlow: Flow<AppSettingsState> = context.appDataStore.data.map { prefs ->
@@ -477,7 +516,14 @@ class SettingsDataStore(private val context: Context) {
                 ?: "",
             lastDismissedOrInstalledTag = prefs[Keys.DISMISSED_UPDATE_VERSION]
                 ?: prefs[Keys.LAST_DISMISSED_OR_INSTALLED_TAG]
-                ?: ""
+                ?: "",
+            movieMetadataMode = MovieMetadataMode.fromStored(prefs[Keys.MOVIE_METADATA_MODE]),
+            movieMetadataExcludedFolders = prefs[Keys.MOVIE_METADATA_EXCLUDED_FOLDERS] ?: emptySet(),
+            userMarkedMovieFolders = prefs[Keys.USER_MARKED_MOVIE_FOLDERS] ?: emptySet(),
+            manualMovieVideoIds = prefs[Keys.MANUAL_MOVIE_VIDEO_IDS]?.mapNotNull { it.toLongOrNull() }?.toSet() ?: emptySet(),
+            ignoredMetadataVideoIds = prefs[Keys.IGNORED_METADATA_VIDEO_IDS]?.mapNotNull { it.toLongOrNull() }?.toSet() ?: emptySet(),
+            customTmdbApiKey = BiometricAuth.decryptSecretValue(prefs[Keys.CUSTOM_TMDB_API_KEY] ?: ""),
+            toggleMotionStyle = ToggleMotionStyle.fromStored(prefs[Keys.TOGGLE_MOTION_STYLE])
         )
     }
 
@@ -974,5 +1020,78 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setLastDismissedOrInstalledTag(tagName: String) {
         setDismissedUpdateVersion(tagName)
+    }
+
+    suspend fun setMovieMetadataMode(mode: MovieMetadataMode) {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.MOVIE_METADATA_MODE] = mode.name
+        }
+    }
+
+    suspend fun setMovieMetadataExcludedFolders(folders: Set<String>) {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.MOVIE_METADATA_EXCLUDED_FOLDERS] = folders
+        }
+    }
+
+    suspend fun setUserMarkedMovieFolders(folders: Set<String>) {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.USER_MARKED_MOVIE_FOLDERS] = folders
+        }
+    }
+
+    suspend fun setVideoManualMovieOverride(videoId: Long, treatAsMovie: Boolean) {
+        context.appDataStore.edit { prefs ->
+            val manual = prefs[Keys.MANUAL_MOVIE_VIDEO_IDS]?.toMutableSet() ?: mutableSetOf()
+            val ignored = prefs[Keys.IGNORED_METADATA_VIDEO_IDS]?.toMutableSet() ?: mutableSetOf()
+            if (treatAsMovie) {
+                manual.add(videoId.toString())
+                ignored.remove(videoId.toString())
+            } else {
+                manual.remove(videoId.toString())
+            }
+            prefs[Keys.MANUAL_MOVIE_VIDEO_IDS] = manual
+            prefs[Keys.IGNORED_METADATA_VIDEO_IDS] = ignored
+        }
+    }
+
+    suspend fun setVideoMetadataIgnored(videoId: Long, ignored: Boolean) {
+        context.appDataStore.edit { prefs ->
+            val ignoredSet = prefs[Keys.IGNORED_METADATA_VIDEO_IDS]?.toMutableSet() ?: mutableSetOf()
+            val manualSet = prefs[Keys.MANUAL_MOVIE_VIDEO_IDS]?.toMutableSet() ?: mutableSetOf()
+            if (ignored) {
+                ignoredSet.add(videoId.toString())
+                manualSet.remove(videoId.toString())
+            } else {
+                ignoredSet.remove(videoId.toString())
+            }
+            prefs[Keys.IGNORED_METADATA_VIDEO_IDS] = ignoredSet
+            prefs[Keys.MANUAL_MOVIE_VIDEO_IDS] = manualSet
+        }
+    }
+
+    suspend fun setCustomTmdbApiKey(rawKey: String) {
+        val cleaned = rawKey.trim()
+        context.appDataStore.edit { prefs ->
+            if (cleaned.isEmpty()) {
+                prefs.remove(Keys.CUSTOM_TMDB_API_KEY)
+            } else {
+                prefs[Keys.CUSTOM_TMDB_API_KEY] = BiometricAuth.encryptSecretValue(cleaned)
+            }
+        }
+    }
+
+    suspend fun setVideoWatched(videoId: Long, watched: Boolean) {
+        context.appDataStore.edit { prefs ->
+            val watchedSet = prefs[Keys.WATCHED_VIDEO_IDS]?.toMutableSet() ?: mutableSetOf()
+            if (watched) watchedSet.add(videoId.toString()) else watchedSet.remove(videoId.toString())
+            prefs[Keys.WATCHED_VIDEO_IDS] = watchedSet
+        }
+    }
+
+    suspend fun setToggleMotionStyle(style: ToggleMotionStyle) {
+        context.appDataStore.edit { prefs ->
+            prefs[Keys.TOGGLE_MOTION_STYLE] = style.storedKey
+        }
     }
 }

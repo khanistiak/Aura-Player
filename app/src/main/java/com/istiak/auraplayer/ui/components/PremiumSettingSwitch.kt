@@ -68,6 +68,18 @@ fun PremiumSettingSwitch(
     modifier: Modifier = Modifier,
     enabled: Boolean = true
 ) {
+    val motionStyle = LocalToggleMotionStyle.current
+    if (motionStyle != ToggleMotionStyle.STANDARD) {
+        AuraMorphToggle(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            style = motionStyle,
+            enabled = enabled,
+            modifier = modifier
+        )
+        return
+    }
+
     val palette = LocalExtendedPalette.current
     val isDark = palette.isDark
     val primary = MaterialTheme.colorScheme.primary

@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.istiak.auraplayer.ui.components.LiquidGlassDialogBlurBehind
 import com.istiak.auraplayer.ui.theme.LocalExtendedPalette
 
 /**
@@ -152,6 +153,7 @@ fun LiquidGlassUpdateDialog(
         onDismissRequest = onLater,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        LiquidGlassDialogBlurBehind(blurRadius = 22.dp, dimAmount = 0.36f)
         Box(
             modifier = Modifier
                 .padding(horizontal = 20.dp)

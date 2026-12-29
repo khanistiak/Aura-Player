@@ -1,8 +1,10 @@
 package com.istiak.auraplayer
 
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -67,10 +69,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -94,6 +99,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.istiak.auraplayer.ui.components.AuraLiquidShimmerPlaceholder
 import com.istiak.auraplayer.ui.components.pressBounce
+import com.istiak.auraplayer.ui.components.rememberAmbientAccentColor
 import com.istiak.auraplayer.ui.components.tvFocusHighlight
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
@@ -137,6 +143,7 @@ fun TvHomeScreen(
     onOpenSettings: () -> Unit,
     onOpenWifiTransfer: () -> Unit,
     onPlayVideo: (VideoItem, List<VideoItem>) -> Unit,
+    onOpenMovieDetails: (VideoItem, List<VideoItem>) -> Unit = { vid, list -> onPlayVideo(vid, list) },
     onResumeContinueWatching: (VideoItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -238,22 +245,121 @@ fun TvHomeScreen(
         activeFolderPath?.let { path -> filteredFolders.firstOrNull { it.path == path } }
     }
 
-    // Soft ice-white Liquid Glass background (#F2F6FD) with ambient royal-blue glass glows
+    var focusedBackdropVideo by remember { mutableStateOf<VideoItem?>(null) }
+    val activeBackdropVideo = remember(focusedBackdropVideo, featuredVideos, filteredVideos, selectedFolder) {
+        focusedBackdropVideo
+            ?: selectedFolder?.videos?.firstOrNull()
+            ?: featuredVideos.firstOrNull()?.video
+            ?: filteredVideos.firstOrNull()
+    }
+    val rawBackdropAccent = rememberAmbientAccentColor(
+        video = activeBackdropVideo,
+        imageLoader = imageLoader,
+        enabled = settings.showVideoThumbnails && activeBackdropVideo != null,
+        fallbackColor = Color(0xFF93C5FD)
+    )
+    val animatedBackdropAccent by animateColorAsState(
+        targetValue = rawBackdropAccent,
+        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        label = "tv_backdrop_ambient_color"
+    )
+
+    // Soft ice-white Liquid Glass background (#F2F6FD) with dynamic ambient focus backdrop crossfade
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(TvBgIceWhite)
-            .background(
-                Brush.radialGradient(
-                    colors = listOf(
-                        Color(0xFFDBEAFE).copy(alpha = 0.65f),
-                        Color.Transparent
-                    ),
-                    radius = 900f
-                )
-            )
             .testTag("tv_home_screen")
     ) {
+        // Heavily blurred, low-opacity movie thumbnail crossfade behind the glass canvas
+        if (settings.showVideoThumbnails && activeBackdropVideo != null) {
+            val tvContext = LocalContext.current
+            val thumbnailRefreshGen by ThumbnailCacheManager.refreshGeneration.collectAsState()
+            Crossfade(
+                targetState = activeBackdropVideo,
+                animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+                label = "tv_focus_backdrop_crossfade",
+                modifier = Modifier.fillMaxSize()
+            ) { backdropVid ->
+                val backdropKey = remember(
+                    backdropVid.id,
+                    backdropVid.uri,
+                    backdropVid.filePath,
+                    backdropVid.vaultFilePath,
+                    backdropVid.durationMs,
+                    backdropVid.dateModifiedSec,
+                    backdropVid.isVaultItem,
+                    backdropVid.width,
+                    backdropVid.height,
+                    backdropVid.rotationDegrees,
+                    backdropVid.sizeBytes
+                ) {
+                    VideoThumbnailKey(
+                        uri = backdropVid.uri,
+                        filePath = backdropVid.filePath ?: backdropVid.vaultFilePath,
+                        durationMs = backdropVid.durationMs,
+                        dateModifiedSec = backdropVid.dateModifiedSec,
+                        isVaultItem = backdropVid.isVaultItem,
+                        width = backdropVid.width,
+                        height = backdropVid.height,
+                        orientationDegrees = backdropVid.rotationDegrees,
+                        videoId = backdropVid.id,
+                        fileSizeBytes = backdropVid.sizeBytes
+                    )
+                }
+                val backdropReq = remember(tvContext, backdropKey, thumbnailRefreshGen) {
+                    ImageRequest.Builder(tvContext)
+                        .data(backdropKey)
+                        .size(640, 360)
+                        .memoryCacheKey("${backdropKey.stableDiskKey}_r$thumbnailRefreshGen")
+                        .diskCacheKey(backdropKey.stableDiskKey)
+                        .crossfade(false)
+                        .build()
+                }
+                AsyncImage(
+                    model = backdropReq,
+                    imageLoader = imageLoader,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.22f else 0.10f)
+                        .then(
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                Modifier.blur(radius = 38.dp)
+                            } else {
+                                Modifier
+                            }
+                        )
+                )
+            }
+        }
+
+        // Translucent ice-white veil + animated dominant radial tint to guarantee crisp 10-foot legibility
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            TvBgIceWhite.copy(alpha = 0.72f),
+                            TvBgIceWhite.copy(alpha = 0.88f),
+                            TvBgIceWhite.copy(alpha = 0.96f)
+                        )
+                    )
+                )
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(
+                            animatedBackdropAccent.copy(alpha = 0.28f),
+                            animatedBackdropAccent.copy(alpha = 0.10f),
+                            Color.Transparent
+                        ),
+                        radius = 1100f
+                    )
+                )
+        )
+
         if (showSubtitlePanel) {
             TvSubtitleCustomizationPanel(
                 onBack = { showSubtitlePanel = false },
@@ -389,7 +495,31 @@ fun TvHomeScreen(
                                 imageLoader = imageLoader,
                                 playbackProgress = playbackProgress,
                                 onBack = { activeFolderPath = null },
-                                onPlayVideo = { vid -> onPlayVideo(vid, selectedFolder.videos) }
+                                onPlayVideo = { vid ->
+                                    val detection = runCatching { MovieDetectionEngine.evaluate(vid, settings) }.getOrNull()
+                                    val isHardExcluded = MovieDetectionEngine.isHardExcludedCapture(vid)
+                                    val inMovies = MovieDetectionEngine.isInsidePriorityMovieFolder(vid)
+                                    val isIgnored = vid.id in settings.ignoredMetadataVideoIds &&
+                                        vid.id !in settings.manualMovieVideoIds
+                                    val isExcluded = detection?.isExcluded == true
+                                    val shouldOpenDetail = detection?.isEligible == true
+                                    val routeTarget = if (shouldOpenDetail) "MovieDetailScreen" else "VideoPlayerScreen"
+                                    val callerSuffix = if (!shouldOpenDetail && inMovies && !isHardExcluded) {
+                                        val callerTrace = Throwable().stackTrace.drop(1)
+                                            .filter { it.className.startsWith("com.istiak.auraplayer") }.take(8)
+                                            .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+                                        " caller=[$callerTrace]"
+                                    } else ""
+                                    android.util.Log.i(
+                                        "AuraMovieRoute",
+                                        "videoId=${vid.id} title=${vid.displayName.ifBlank { vid.title }} source=tv_folder durationMs=${vid.durationMs} folder=${vid.folderName} rel=${vid.relativePath} inMovies=$inMovies hardExcluded=$isHardExcluded ignored=$isIgnored excluded=$isExcluded mode=${settings.movieMetadataMode.name} reason=\"${detection?.reason.orEmpty()}\" target=$routeTarget$callerSuffix"
+                                    )
+                                    if (shouldOpenDetail) {
+                                        onOpenMovieDetails(vid, selectedFolder.videos)
+                                    } else {
+                                        onPlayVideo(vid, selectedFolder.videos)
+                                    }
+                                }
                             )
                         }
                         contentState == "TAB_ALL_VIDEOS" -> {
@@ -400,13 +530,41 @@ fun TvHomeScreen(
                                 settings = settings,
                                 imageLoader = imageLoader,
                                 playbackProgress = playbackProgress,
-                                onPlayVideo = { vid -> onPlayVideo(vid, filteredVideos) }
+                                onPlayVideo = { vid ->
+                                    val detection = runCatching { MovieDetectionEngine.evaluate(vid, settings) }.getOrNull()
+                                    val isHardExcluded = MovieDetectionEngine.isHardExcludedCapture(vid)
+                                    val inMovies = MovieDetectionEngine.isInsidePriorityMovieFolder(vid)
+                                    val isIgnored = vid.id in settings.ignoredMetadataVideoIds &&
+                                        vid.id !in settings.manualMovieVideoIds
+                                    val isExcluded = detection?.isExcluded == true
+                                    val shouldOpenDetail = detection?.isEligible == true
+                                    val routeTarget = if (shouldOpenDetail) "MovieDetailScreen" else "VideoPlayerScreen"
+                                    val callerSuffix = if (!shouldOpenDetail && inMovies && !isHardExcluded) {
+                                        val callerTrace = Throwable().stackTrace.drop(1)
+                                            .filter { it.className.startsWith("com.istiak.auraplayer") }.take(8)
+                                            .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+                                        " caller=[$callerTrace]"
+                                    } else ""
+                                    android.util.Log.i(
+                                        "AuraMovieRoute",
+                                        "videoId=${vid.id} title=${vid.displayName.ifBlank { vid.title }} source=tv_all_videos durationMs=${vid.durationMs} folder=${vid.folderName} rel=${vid.relativePath} inMovies=$inMovies hardExcluded=$isHardExcluded ignored=$isIgnored excluded=$isExcluded mode=${settings.movieMetadataMode.name} reason=\"${detection?.reason.orEmpty()}\" target=$routeTarget$callerSuffix"
+                                    )
+                                    if (shouldOpenDetail) {
+                                        onOpenMovieDetails(vid, filteredVideos)
+                                    } else {
+                                        onPlayVideo(vid, filteredVideos)
+                                    }
+                                },
+                                onFocusVideo = { vid -> focusedBackdropVideo = vid }
                             )
                         }
                         contentState == "TAB_FOLDERS" -> {
                             TvFoldersOnlyContent(
                                 folders = filteredFolders,
-                                onOpenFolder = { folder -> activeFolderPath = folder.path }
+                                onOpenFolder = { folder -> activeFolderPath = folder.path },
+                                onFocusFolder = { folder ->
+                                    folder.videos.firstOrNull()?.let { focusedBackdropVideo = it }
+                                }
                             )
                         }
                         else -> {
@@ -418,13 +576,35 @@ fun TvHomeScreen(
                                 imageLoader = imageLoader,
                                 firstCardFocusRequester = if (featuredVideos.isNotEmpty()) initialFocusRequester else null,
                                 onPlayFeatured = { item ->
-                                    if (continueWatchingItems.any { it.video.id == item.video.id }) {
-                                        onResumeContinueWatching(item.video)
+                                    val vid = item.video
+                                    val detection = runCatching { MovieDetectionEngine.evaluate(vid, settings) }.getOrNull()
+                                    val isHardExcluded = MovieDetectionEngine.isHardExcludedCapture(vid)
+                                    val inMovies = MovieDetectionEngine.isInsidePriorityMovieFolder(vid)
+                                    val isIgnored = vid.id in settings.ignoredMetadataVideoIds &&
+                                        vid.id !in settings.manualMovieVideoIds
+                                    val isExcluded = detection?.isExcluded == true
+                                    val shouldOpenDetail = detection?.isEligible == true
+                                    val routeTarget = if (shouldOpenDetail) "MovieDetailScreen" else "VideoPlayerScreen"
+                                    val callerSuffix = if (!shouldOpenDetail && inMovies && !isHardExcluded) {
+                                        val callerTrace = Throwable().stackTrace.drop(1)
+                                            .filter { it.className.startsWith("com.istiak.auraplayer") }.take(8)
+                                            .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+                                        " caller=[$callerTrace]"
+                                    } else ""
+                                    android.util.Log.i(
+                                        "AuraMovieRoute",
+                                        "videoId=${vid.id} title=${vid.displayName.ifBlank { vid.title }} source=tv_featured durationMs=${vid.durationMs} folder=${vid.folderName} rel=${vid.relativePath} inMovies=$inMovies hardExcluded=$isHardExcluded ignored=$isIgnored excluded=$isExcluded mode=${settings.movieMetadataMode.name} reason=\"${detection?.reason.orEmpty()}\" target=$routeTarget$callerSuffix"
+                                    )
+                                    if (shouldOpenDetail) {
+                                        onOpenMovieDetails(vid, filteredVideos)
+                                    } else if (continueWatchingItems.any { it.video.id == vid.id }) {
+                                        onResumeContinueWatching(vid)
                                     } else {
-                                        onPlayVideo(item.video, filteredVideos)
+                                        onPlayVideo(vid, filteredVideos)
                                     }
                                 },
-                                onOpenFolder = { folder -> activeFolderPath = folder.path }
+                                onOpenFolder = { folder -> activeFolderPath = folder.path },
+                                onFocusVideo = { vid -> focusedBackdropVideo = vid }
                             )
                         }
                     }
@@ -776,7 +956,8 @@ private fun TvHomeOverviewContent(
     imageLoader: ImageLoader,
     firstCardFocusRequester: FocusRequester?,
     onPlayFeatured: (ContinueWatchingItem) -> Unit,
-    onOpenFolder: (VideoFolder) -> Unit
+    onOpenFolder: (VideoFolder) -> Unit,
+    onFocusVideo: (VideoItem) -> Unit = {}
 ) {
     val folderRows = remember(folders) { folders.chunked(4) }
 
@@ -830,6 +1011,7 @@ private fun TvHomeOverviewContent(
                                 showThumbnails = settings.showVideoThumbnails,
                                 imageLoader = imageLoader,
                                 onClick = { onPlayFeatured(item) },
+                                onFocused = { onFocusVideo(item.video) },
                                 modifier = Modifier
                                     .width(244.dp)
                                     .then(
@@ -885,6 +1067,7 @@ private fun TvHomeOverviewContent(
                         TvFolderCard(
                             folder = folder,
                             onClick = { onOpenFolder(folder) },
+                            onFocused = { folder.videos.firstOrNull()?.let(onFocusVideo) },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -916,7 +1099,8 @@ private fun TvHomeOverviewContent(
 @Composable
 private fun TvFoldersOnlyContent(
     folders: List<VideoFolder>,
-    onOpenFolder: (VideoFolder) -> Unit
+    onOpenFolder: (VideoFolder) -> Unit,
+    onFocusFolder: (VideoFolder) -> Unit = {}
 ) {
     val folderRows = remember(folders) { folders.chunked(4) }
     LazyColumn(
@@ -955,6 +1139,7 @@ private fun TvFoldersOnlyContent(
                     TvFolderCard(
                         folder = folder,
                         onClick = { onOpenFolder(folder) },
+                        onFocused = { onFocusFolder(folder) },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -1058,7 +1243,8 @@ private fun TvVideosGridContent(
     settings: AppSettingsState,
     imageLoader: ImageLoader,
     playbackProgress: PlaybackProgressSnapshot,
-    onPlayVideo: (VideoItem) -> Unit
+    onPlayVideo: (VideoItem) -> Unit,
+    onFocusVideo: (VideoItem) -> Unit = {}
 ) {
     val videoRows = remember(videos) { videos.chunked(4) }
     LazyColumn(
@@ -1100,6 +1286,7 @@ private fun TvVideosGridContent(
                         showThumbnails = settings.showVideoThumbnails,
                         imageLoader = imageLoader,
                         onClick = { onPlayVideo(video) },
+                        onFocused = { onFocusVideo(video) },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -1118,7 +1305,8 @@ private fun TvVideoThumbnailCard(
     showThumbnails: Boolean,
     imageLoader: ImageLoader,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onFocused: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val thumbShape = RoundedCornerShape(16.dp)
@@ -1131,6 +1319,7 @@ private fun TvVideoThumbnailCard(
     Column(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier
+            .onFocusChanged { if (it.isFocused) onFocused() }
             .tvFocusHighlight(
                 shape = RoundedCornerShape(18.dp),
                 scaleOnFocus = 1.04f,
@@ -1291,7 +1480,8 @@ private fun TvVideoThumbnailCard(
 private fun TvFolderCard(
     folder: VideoFolder,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onFocused: () -> Unit = {}
 ) {
     val cardShape = RoundedCornerShape(18.dp)
     val metadataText = remember(folder) { formatTvFolderMeta(folder) }
@@ -1301,6 +1491,7 @@ private fun TvFolderCard(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
         modifier = modifier
+            .onFocusChanged { if (it.isFocused) onFocused() }
             .tvFocusHighlight(
                 shape = cardShape,
                 scaleOnFocus = 1.04f,
