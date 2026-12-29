@@ -991,14 +991,27 @@ class TmdbMetadataRepository(private val context: Context) {
             }
         }
 
+        private fun sanitizeApiKey(raw: String): String {
+            return raw.trim().removeSurrounding("\"").trim()
+        }
+
+        private fun isUsableApiKey(candidate: String): Boolean {
+            return candidate.isNotEmpty() && !candidate.equals(PLACEHOLDER_KEY, ignoreCase = true)
+        }
+
+        fun hasBuiltInApiKey(): Boolean {
+            val builtIn = sanitizeApiKey(runCatching { BuildConfig.TMDB_API_KEY }.getOrDefault(""))
+            return isUsableApiKey(builtIn)
+        }
+
         fun resolveApiKey(customKey: String): String {
-            val builtIn = runCatching { BuildConfig.TMDB_API_KEY }.getOrDefault("").trim()
-            if (builtIn.isNotEmpty() && !builtIn.equals(PLACEHOLDER_KEY, ignoreCase = true)) {
+            val builtIn = sanitizeApiKey(runCatching { BuildConfig.TMDB_API_KEY }.getOrDefault(""))
+            if (isUsableApiKey(builtIn)) {
                 logKeyPresenceOnce(source = "build_config", present = true, length = builtIn.length)
                 return builtIn
             }
-            val custom = customKey.trim()
-            if (custom.isNotEmpty() && !custom.equals(PLACEHOLDER_KEY, ignoreCase = true)) {
+            val custom = sanitizeApiKey(customKey)
+            if (isUsableApiKey(custom)) {
                 logKeyPresenceOnce(source = "custom_settings", present = true, length = custom.length)
                 return custom
             }

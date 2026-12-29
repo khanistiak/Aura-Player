@@ -417,13 +417,14 @@ fun FolderSettingsScreen(
                         testTag = "fs_movie_metadata_excluded_row"
                     )
 
-                    val hasBuiltInKey = BuildConfig.TMDB_API_KEY.isNotBlank() &&
-                        BuildConfig.TMDB_API_KEY != "TMDB_API_KEY_DEFAULT_VALUE"
+                    val hasBuiltInKey = TmdbMetadataRepository.hasBuiltInApiKey()
                     val keyDesc = when {
+                        hasBuiltInKey && settings.customTmdbApiKey.isNotBlank() ->
+                            "App TMDb key active · Fallback saved (encrypted)"
                         settings.customTmdbApiKey.isNotBlank() ->
-                            "Custom key saved (encrypted on device)"
+                            "Custom fallback key saved (encrypted on device)"
                         hasBuiltInKey ->
-                            "Using app TMDb key · Tap to override"
+                            "Using app TMDb key · Tap to add fallback"
                         else ->
                             "Optional fallback · No key configured"
                     }
